@@ -8,3 +8,7 @@ __pycache__/
 .pytest_cache/
 .idea/
 .vscode/
+jarvis_memory.db
+jarvis_node_permissions.json
+jarvis_node_tls/
+intruders/
