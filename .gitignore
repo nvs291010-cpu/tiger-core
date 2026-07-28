@@ -12,3 +12,12 @@ jarvis_memory.db
 jarvis_node_permissions.json
 jarvis_node_tls/
 intruders/
+
+# --- TIGER / credential safety (managed by setup_git.py) ---
+logs/
+logs/**
+.env.*
+!.env.example
+*.pem
+*.key
+*.log

@@ -1,0 +1,22 @@
+{
+  "generated_at": "20260728T113222Z",
+  "engine": "TigerEngine",
+  "details": {
+    "domain": "example.com",
+    "spf_present": false,
+    "dmarc_present": false,
+    "spf_records": [],
+    "dmarc_records": [],
+    "txt_records": [],
+    "a_records": [
+      "104.20.23.154",
+      "172.66.147.243",
+      "2606:4700:90d5:72db:f2c5:6d6:ef6b:ff98"
+    ],
+    "mx_detected": false,
+    "missing_frameworks": [
+      "SPF",
+      "DMARC"
+    ]
+  }
+}

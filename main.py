@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+print("[DEBUG] main.py loading")
+
 import sys
+import threading
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
@@ -20,6 +23,21 @@ def register_grounding_citation_sink(
     """GUI hook: push new grounding citations to the Multimodal Media Canvas."""
     global _grounding_citation_sink
     _grounding_citation_sink = callback
+
+
+def register_remote_target_hooks(app: object) -> None:
+    """Wire remote_node.py camera frames and disconnect alerts into the dashboard queue."""
+    from tools import TARGET_NODE_OFFLINE_MSG, configure_remote_target_callbacks
+
+    ui_queue = getattr(app, "_ui_queue", None)
+    if ui_queue is None:
+        return
+
+    configure_remote_target_callbacks(
+        on_frame=lambda jpeg: ui_queue.put(("camera_frame", jpeg)),
+        on_disconnect=lambda: ui_queue.put(("remote_target_offline", TARGET_NODE_OFFLINE_MSG)),
+        on_activity=lambda line: ui_queue.put(("activity", str(line))),
+    )
 
 
 def voice_capture_max_seconds(fallback: float = 60.0) -> float:
@@ -98,12 +116,29 @@ def _run_headless_cli() -> None:
 
 
 def _run_desktop_gui() -> None:
+    import threading
+
+    print("[DEBUG] _run_desktop_gui() — launching GUI on primary thread")
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("Jarvis GUI must start from the primary thread.")
+
     import telemetry
 
     from ui import run_gui
 
     telemetry.log_activity("[CAMERA] HUD ready — Wi-Fi camera nodes can attach to Media Canvas.")
     run_gui()
+    print("[DEBUG] run_gui() returned")
+
+
+def _grounding_chip_title(web: object, domain: str) -> str:
+    """Prefer Gemini web title, else a friendly site name."""
+    from overview_formatter import domain_to_chip_title
+
+    raw_title = (getattr(web, "title", None) or "").strip()
+    if raw_title:
+        return raw_title[:80]
+    return domain_to_chip_title(domain)
 
 
 def _domain_label(domain: str | None, uri: str | None) -> str:
@@ -170,7 +205,13 @@ def iter_grounding_citations(chunk: object) -> list[dict[str, str]]:
             continue
         if not uri:
             uri = f"https://{domain}"
-        cites.append({"domain": domain, "url": uri})
+        cites.append(
+            {
+                "domain": domain,
+                "url": uri,
+                "title": _grounding_chip_title(web, domain),
+            }
+        )
     return cites
 
 
@@ -236,6 +277,59 @@ def spawn_wifi_camera_pipeline(
     return thread
 
 
+def push_holographic_diagnostic(ui_queue: Any, markdown: str) -> None:
+    """Render a failure/diagnostic block in the Results (AI Overview) panel."""
+    body = (markdown or "").strip()
+    if not body:
+        return
+    ui_queue.put(("stream_start", None))
+    step = 64
+    for offset in range(0, len(body), step):
+        ui_queue.put(("stream_chunk", body[offset : offset + step]))
+    ui_queue.put(("stream_end", body))
+
+
+def prepare_command_off_main_thread(
+    ui_queue: Any,
+    adapter: TorRoutingUiAdapter,
+    text: str,
+) -> str:
+    """Tor/Ghost prep on a worker thread (never blocks Tk mainloop)."""
+    ui_queue.put(
+        (
+            "universe_op",
+            {"active": True, "progress": 0.08, "label": "Secure routing / Tor prep"},
+        )
+    )
+    try:
+        return prepare_agent_command_with_tor(adapter, text)
+    except Exception as exc:
+        from tools import format_network_diagnostic
+
+        push_holographic_diagnostic(
+            ui_queue, format_network_diagnostic("Tor/Ghost proxy prep", exc)
+        )
+        return text
+    finally:
+        ui_queue.put(("universe_op", {"active": False, "progress": 1.0}))
+
+
+def schedule_async_agent_command(
+    ui_queue: Any,
+    adapter: TorRoutingUiAdapter,
+    text: str,
+    *,
+    final: bool = False,
+) -> None:
+    """Decouple network-heavy command prep from the UI thread."""
+
+    def work() -> None:
+        prepared = prepare_command_off_main_thread(ui_queue, adapter, text)
+        ui_queue.put(("agent_prepared", {"text": prepared, "final": final}))
+
+    threading.Thread(target=work, name="jarvis-agent-prep", daemon=True).start()
+
+
 def orchestrate_dashboard_text_command(app: object, text: str) -> None:
     """
     Non-blocking GUI console path: activity log + Gemini streaming (no microphone).
@@ -271,18 +365,86 @@ def orchestrate_dashboard_text_command(app: object, text: str) -> None:
             refresh()
         return
 
-    submit = getattr(worker, "submit_text_command", None)
-    if callable(submit):
-        submit(command)
+    schedule_async_agent_command(
+        getattr(app, "_ui_queue"),
+        TorRoutingUiAdapter(getattr(app, "_ui_queue")),
+        command,
+        final=False,
+    )
 
     touch = getattr(app, "_touch_idle_clock", None)
     if callable(touch):
         touch()
 
 
+class TorRoutingUiAdapter:
+    """Minimal app surface for Tor prefetch → overview panel routing."""
+
+    def __init__(self, ui_queue: Any) -> None:
+        self._ui_queue = ui_queue
+
+    def _append_activity(self, line: str) -> None:
+        self._ui_queue.put(("activity", str(line)))
+
+
+def push_ai_overview_to_panel(app: object, markdown: str) -> None:
+    """Stream markdown into the Results panel AI Overview renderer."""
+    q = getattr(app, "_ui_queue", None)
+    if q is None:
+        return
+    body = markdown or ""
+    q.put(("stream_start", None))
+    step = 96
+    for offset in range(0, len(body), step):
+        q.put(("stream_chunk", body[offset : offset + step]))
+    q.put(("stream_end", body))
+
+
+def prepare_agent_command_with_tor(app: object | None, text: str) -> str:
+    """
+    When Ghost Mode targets .onion or deep-security leak OSINT, arm Tor routing,
+    prefetch URLs into the overview panel, and augment the agent prompt.
+    """
+    import ghost_mode
+    from tools import (
+        arm_tor_intel_routing,
+        extract_tor_fetch_url,
+        should_route_command_via_tor,
+        tor_fetch_page_text,
+    )
+
+    command = (text or "").strip()
+    if not command or not ghost_mode.is_ghost_mode_active():
+        return command
+    if not should_route_command_via_tor(command):
+        return command
+
+    arm_tor_intel_routing()
+    append = getattr(app, "_append_activity", None) if app is not None else None
+    if callable(append):
+        append("[GHOST MODE] Tor OSINT routing engaged for this request.")
+
+    url = extract_tor_fetch_url(command)
+    if url and app is not None:
+        extracted = tor_fetch_page_text(url)
+        overview = f"## Tor intelligence extract\n\n**Source:** `{url}`\n\n{extracted}"
+        push_ai_overview_to_panel(app, overview)
+        if not extracted.startswith("Error"):
+            command = (
+                f"{command}\n\n---\n"
+                "Tor SOCKS5 prefetch (see AI Overview above). "
+                "Summarize for the operator and support follow-up questions:\n\n"
+                f"{extracted[:6000]}"
+            )
+    return command
+
+
 def main() -> None:
+    print("[DEBUG] main() start")
     load_config()
+    print("[DEBUG] config loaded")
     lock_system()
+    print("[DEBUG] auth lock initialized")
 
     if "--reset-registration" in sys.argv:
         _reset_registration_flag()
@@ -293,7 +455,9 @@ def main() -> None:
         return
 
     _run_desktop_gui()
+    print("[DEBUG] main() finished (GUI closed)")
 
 
 if __name__ == "__main__":
+    print("[DEBUG] __main__ invoking main()")
     main()

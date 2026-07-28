@@ -1,0 +1,29 @@
+{
+  "generated_at": "20260728T113220Z",
+  "engine": "TigerEngine",
+  "details": {
+    "ip": "127.0.0.1",
+    "hostname": "NVS",
+    "reverse_dns_ok": true,
+    "reachable_ports": [],
+    "checked_ports": [
+      80,
+      443,
+      22,
+      8080
+    ],
+    "closed_or_filtered_ports": [
+      80,
+      443,
+      22,
+      8080
+    ],
+    "scope": {
+      "version": 4,
+      "is_private": true,
+      "is_loopback": true,
+      "is_link_local": false
+    },
+    "connected": true
+  }
+}

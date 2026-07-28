@@ -1,0 +1,37 @@
+version: "3.9"
+
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: juice-shop-target
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    networks:
+      - secops_lab
+
+  kali:
+    image: kalilinux/kali-rolling:latest
+    container_name: kali-attacker
+    working_dir: /workspace
+    tty: true
+    stdin_open: true
+    command:
+      - /bin/bash
+      - -lc
+      - |
+        apt-get update &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -y nmap gobuster curl ca-certificates python3 python3-pip &&
+        mkdir -p /workspace/logs /workspace/reports /workspace/agents &&
+        echo "Kali lab container ready. Target: http://juice-shop:3000" &&
+        tail -f /dev/null
+    volumes:
+      - ./:/workspace
+    depends_on:
+      - juice-shop
+    networks:
+      - secops_lab
+
+networks:
+  secops_lab:
+    driver: bridge

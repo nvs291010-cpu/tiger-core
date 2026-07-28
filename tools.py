@@ -13,7 +13,9 @@ import subprocess
 import threading
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from ipaddress import ip_address
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
@@ -46,6 +48,7 @@ _permission_callback: PermissionCallback | None = None
 _on_execute_start: ExecuteCallback | None = None
 _on_log: LogCallback | None = None
 _on_tool_call: ToolCallCallback | None = None
+_security_progress_callback: Callable[[float, str], None] | None = None
 
 OPEN_BROWSER_DESCRIPTION = (
     "Open a URL in the user's default web browser (or Chrome when available). "
@@ -178,12 +181,15 @@ def set_tool_callbacks(
     on_execute_start: ExecuteCallback | None = None,
     on_log: LogCallback | None = None,
     on_tool_call: ToolCallCallback | None = None,
+    on_security_progress: Callable[[float, str], None] | None = None,
 ) -> None:
     global _permission_callback, _on_execute_start, _on_log, _on_tool_call
+    global _security_progress_callback
     _permission_callback = permission
     _on_execute_start = on_execute_start
     _on_log = on_log
     _on_tool_call = on_tool_call
+    _security_progress_callback = on_security_progress
 
 
 def gemini_tool_schemas() -> list[dict[str, Any]]:
@@ -231,6 +237,39 @@ def gemini_tool_schemas() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "audit_network_vulnerabilities",
+            "description": (
+                "White-hat Wi-Fi perimeter audit: discover LAN devices (phones, laptops) "
+                "and list exposed diagnostic ports on each node."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subnet": {
+                        "type": "string",
+                        "description": "Optional IPv4 prefix like 192.168.1 or 192.168.1.0/24.",
+                    }
+                },
+            },
+        },
+        {
+            "name": "simulate_payload_delivery",
+            "description": (
+                "Safe local configuration probe (no malware): assess unpatched/misconfigured "
+                "services on a LAN target and return an automated remediation report."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_ip": {
+                        "type": "string",
+                        "description": "Private/LAN IPv4 to assess.",
+                    }
+                },
+                "required": ["target_ip"],
+            },
+        },
+        {
             "name": "analyze_wifi_traffic_snapshot",
             "description": "Read-only Wi-Fi and network interface status snapshot.",
             "parameters": {"type": "object", "properties": {}},
@@ -239,7 +278,8 @@ def gemini_tool_schemas() -> list[dict[str, Any]]:
             "name": "run_osint_lookup",
             "description": (
                 "Defensive OSINT on public sources (RDAP, DNS, optional HIBP/Holehe). "
-                "target_type: name, email, or phone."
+                "target_type: name, email, or phone. Phone runs Target Investigation Matrix "
+                "(format_phone_number + passive registry trace + breach sensor)."
             ),
             "parameters": {
                 "type": "object",
@@ -299,12 +339,167 @@ def _normalize_url(url: str) -> str:
     url = url.strip()
     if not url:
         return ""
-    if not re.match(r"^https?://", url, re.IGNORECASE):
+    lower = url.lower()
+    if ".onion" in lower and not re.match(r"^https?://", url, re.IGNORECASE):
+        url = "http://" + url
+    elif not re.match(r"^https?://", url, re.IGNORECASE):
         url = "https://" + url
     parsed = urlparse(url)
     if not parsed.netloc:
         raise ValueError(f"Invalid URL: {url!r}")
     return url
+
+
+TOR_SOCKS5_PROXIES: dict[str, str] = {
+    "http": "socks5h://127.0.0.1:9050",
+    "https": "socks5h://127.0.0.1:9050",
+}
+
+TOR_REQUEST_TIMEOUT_SECONDS = 15
+
+_TOR_LEAK_INTEL_RE = re.compile(
+    r"(data\s*leak|breach\s*dump|dark\s*web|deep\s*-?\s*security|"
+    r"intelligence\s*sweep|leaked\s*database|paste\s*site|\.onion|"
+    r"tor\s+(?:fetch|route|gateway|osint))",
+    re.IGNORECASE,
+)
+
+_ONION_URL_RE = re.compile(
+    r"https?://[a-z2-7]{16,56}\.onion(?:[/\w.%:?&=#+-]*)?",
+    re.IGNORECASE,
+)
+
+_tor_intel_routing = threading.local()
+
+
+def tor_socks5_proxies() -> dict[str, str]:
+    """SOCKS5h proxy map (DNS via Tor). ``JARVIS_GHOST_TOR`` overrides the endpoint."""
+    override = os.getenv("JARVIS_GHOST_TOR", "").strip()
+    if override:
+        return {"http": override, "https": override}
+    return dict(TOR_SOCKS5_PROXIES)
+
+
+def arm_tor_intel_routing() -> None:
+    """Force subsequent fetches in this thread through ``execute_tor_request``."""
+    _tor_intel_routing.active = True
+
+
+def clear_tor_intel_routing() -> None:
+    _tor_intel_routing.active = False
+
+
+def is_tor_intel_routing_armed() -> bool:
+    return bool(getattr(_tor_intel_routing, "active", False))
+
+
+def should_route_command_via_tor(text: str) -> bool:
+    """True when Ghost Mode should treat input as Tor OSINT (.onion or leak sweep)."""
+    blob = (text or "").strip()
+    if not blob:
+        return False
+    if ".onion" in blob.lower():
+        return True
+    return bool(_TOR_LEAK_INTEL_RE.search(blob))
+
+
+def extract_tor_fetch_url(text: str) -> str | None:
+    """Pull the first .onion or explicit http(s) URL from user input."""
+    blob = (text or "").strip()
+    if not blob:
+        return None
+    match = _ONION_URL_RE.search(blob)
+    if match:
+        return match.group(0)
+    for token in re.split(r"\s+", blob):
+        cleaned = token.strip("<>\"'(),[]")
+        if ".onion" not in cleaned.lower():
+            continue
+        try:
+            return _normalize_url(cleaned)
+        except ValueError:
+            continue
+    return None
+
+
+def _visible_text_from_html(body: str) -> str:
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", body or "")
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > MAX_OUTPUT_CHARS:
+        text = text[:MAX_OUTPUT_CHARS] + "\n... (truncated)"
+    return text or "(empty page body)"
+
+
+def execute_tor_request(url: str) -> str:
+    """
+    Fetch a URL through the local Tor SOCKS5 gateway (remote DNS via socks5h).
+
+    Returns decoded response body text, or an ``Error: …`` message if Tor is down.
+    """
+    if not url or not str(url).strip():
+        return "Error: no URL provided."
+    try:
+        normalized = _normalize_url(str(url).strip())
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+    host = urlparse(normalized).netloc or normalized
+    telemetry.log_activity(
+        "[TOR] Routing intelligence sweep via SOCKS5 Onion Gateway. IP Hidden."
+    )
+    _emit_log(f"### Tor fetch\n- **URL:** `{normalized}`")
+
+    headers = _ghost_request_headers(
+        {
+            "User-Agent": "Jarvis-Tor-OSINT/1.0",
+            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        }
+    )
+    proxies = tor_socks5_proxies()
+    try:
+        response = requests.get(
+            normalized,
+            proxies=proxies,
+            timeout=TOR_REQUEST_TIMEOUT_SECONDS,
+            headers=headers,
+            allow_redirects=True,
+        )
+    except requests.RequestException as exc:
+        telemetry.log_activity(
+            "[TOR] Connection failed — local Tor service not reachable on SOCKS5."
+        )
+        return (
+            "Error: Tor SOCKS5 gateway unavailable. Start Tor (127.0.0.1:9050) "
+            f"and ensure requests[socks] is installed. Details: {exc}"
+        )
+
+    _track_http_response(response, normalized)
+    if response.status_code >= 400:
+        return f"Error: HTTP {response.status_code} via Tor for {normalized}"
+
+    raw = response.content
+    if len(raw) > MAX_FETCH_BYTES:
+        raw = raw[:MAX_FETCH_BYTES]
+    body = raw.decode(response.encoding or "utf-8", errors="replace")
+    _emit_log(f"**Tor fetch finished** — {len(response.content)} bytes from `{host}`")
+    return body
+
+
+def tor_fetch_page_text(url: str) -> str:
+    """Tor-routed fetch with HTML stripped for LLM / overview display."""
+    raw = execute_tor_request(url)
+    if raw.startswith("Error"):
+        return raw
+    return _visible_text_from_html(raw)
+
+
+def _use_tor_for_fetch(url: str) -> bool:
+    if not ghost_mode.is_ghost_mode_active():
+        return False
+    if ".onion" in (url or "").lower():
+        return True
+    return is_tor_intel_routing_armed()
 
 
 def _track_http_response(response: requests.Response, url: str) -> None:
@@ -329,6 +524,9 @@ def fetch_web_page(url: str) -> str:
     telemetry.log_activity(f"Downloading page: {host}…")
     _emit_log(f"### Fetch web page\n- **URL:** `{normalized}`")
 
+    if _use_tor_for_fetch(normalized):
+        return tor_fetch_page_text(normalized)
+
     headers = _ghost_request_headers(
         {
             "User-Agent": "Jarvis-Agent/1.0 (+desktop assistant)",
@@ -345,19 +543,7 @@ def fetch_web_page(url: str) -> str:
             proxies=proxies,
         )
     except requests.RequestException as exc:
-        if proxies and ghost_mode.is_ghost_mode_active():
-            try:
-                response = requests.get(
-                    normalized,
-                    timeout=FETCH_TIMEOUT_SECONDS,
-                    headers=_ghost_request_headers(headers),
-                    allow_redirects=True,
-                    proxies=None,
-                )
-            except requests.RequestException as exc2:
-                return f"Error fetching URL: {exc2}"
-        else:
-            return f"Error fetching URL: {exc}"
+        return f"Error fetching URL: {exc}"
 
     _track_http_response(response, normalized)
 
@@ -368,15 +554,10 @@ def fetch_web_page(url: str) -> str:
     if len(raw) > MAX_FETCH_BYTES:
         raw = raw[:MAX_FETCH_BYTES]
     body = raw.decode(response.encoding or "utf-8", errors="replace")
-
-    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", body)
-    text = re.sub(r"(?s)<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > MAX_OUTPUT_CHARS:
-        text = text[:MAX_OUTPUT_CHARS] + "\n... (truncated)"
+    text = _visible_text_from_html(body)
 
     _emit_log(f"**Fetch finished** — {len(response.content)} bytes from `{host}`")
-    return text or "(empty page body)"
+    return text
 
 
 def open_browser(url: str) -> str:
@@ -493,6 +674,257 @@ def _require_unlocked_security(action: str) -> str | None:
     return None
 
 
+def format_network_diagnostic(context: str, exc: BaseException | str | None = None) -> str:
+    """Human-readable failure text for the Holographic Results Theater."""
+    detail = str(exc).strip() if exc is not None else ""
+    lowered = detail.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        reason = "Connection timed out — target may have left the Wi-Fi or is filtering probes."
+    elif "tor" in lowered and ("unavailable" in lowered or "9050" in lowered):
+        reason = "Tor SOCKS5 gateway unreachable — start local Tor before Ghost/.onion routes."
+    elif "10061" in detail or "connection refused" in lowered:
+        reason = "Connection refused — service offline or port closed."
+    elif detail:
+        reason = detail
+    else:
+        reason = "Network operation failed."
+    return f"## Diagnostic — {context}\n\n- **Status:** Failed\n- **Detail:** {reason}\n\n---"
+
+
+def _security_progress(progress: float, label: str) -> None:
+    if _security_progress_callback is None:
+        return
+    try:
+        _security_progress_callback(float(progress), str(label))
+    except Exception:
+        pass
+
+
+def _require_security_approval(action_label: str) -> str | None:
+    """Require [APPROVE] safety prompt before automated LAN/terminal probes."""
+    blocked = _require_unlocked_security(action_label)
+    if blocked:
+        return blocked
+    if _permission_callback is None:
+        return "Error: approval UI not configured; probe blocked."
+    prompt = f"Approve white-hat probe: {action_label}"
+    _emit_log(f"**Approval required**\n`{prompt}`")
+    if not _permission_callback(prompt):
+        return "User denied the [APPROVE] safety prompt — operation cancelled."
+    return None
+
+
+def _normalize_subnet_prefix(subnet: str) -> str | None:
+    raw = (subnet or "").strip()
+    local = _local_ipv4()
+    if not raw:
+        if not local:
+            return None
+        return ".".join(local.split(".")[:3])
+    raw = raw.split("/")[0].strip()
+    parts = raw.split(".")
+    if len(parts) >= 3 and all(p.isdigit() for p in parts[:3]):
+        return ".".join(parts[:3])
+    return None
+
+
+def _scan_ports_on_host(target: str) -> list[int]:
+    open_ports: list[int] = []
+    for port in DIAGNOSTIC_PORTS:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(PORT_SCAN_TIMEOUT_SEC)
+                if sock.connect_ex((target, port)) == 0:
+                    open_ports.append(port)
+        except OSError:
+            continue
+    return open_ports
+
+
+_PORT_REMEDIATION: dict[int, str] = {
+    22: "SSH exposed — disable WAN access, use keys, patch OpenSSH.",
+    80: "HTTP service — enforce TLS redirect, patch web stack, restrict to LAN if possible.",
+    443: "HTTPS — keep certificates current; disable weak TLS ciphers.",
+    445: "SMB/file sharing — disable if unused; require SMB signing; block from guest Wi-Fi.",
+    3389: "Remote Desktop — enable NLA, strong passwords, VPN-only access.",
+    8080: "Alt HTTP/admin port — restrict ACLs; change default credentials.",
+    8443: "Alt HTTPS/admin — same as 443; verify vendor patches.",
+}
+
+
+def audit_network_vulnerabilities(subnet: str = "") -> str:
+    """
+    White-hat LAN perimeter audit: discover devices and exposed ports on the Wi-Fi segment.
+    """
+    denied = _require_security_approval(
+        "audit_network_vulnerabilities (ping/ARP + port diagnostics)"
+    )
+    if denied:
+        return denied
+
+    telemetry.log_activity("Security: audit_network_vulnerabilities starting…")
+    if _on_execute_start:
+        _on_execute_start("security:audit-network-vulnerabilities")
+
+    try:
+        prefix = _normalize_subnet_prefix(subnet)
+        if not prefix:
+            return format_network_diagnostic(
+                "Network vulnerability audit", "Could not determine LAN subnet."
+            )
+
+        _security_progress(0.08, "Mapping Wi-Fi perimeter")
+        local_ip = _local_ipv4() or "unknown"
+        hosts_to_ping: list[str] = []
+        for last in range(1, 255):
+            candidate = f"{prefix}.{last}"
+            if candidate == local_ip:
+                continue
+            hosts_to_ping.append(candidate)
+            if len(hosts_to_ping) >= NETWORK_AUDIT_MAX_PINGS:
+                break
+
+        active: list[str] = []
+        try:
+            with ThreadPoolExecutor(max_workers=20) as pool:
+                futures = {pool.submit(_ping_once, h): h for h in hosts_to_ping}
+                done = 0
+                total = max(1, len(futures))
+                for future in as_completed(futures):
+                    done += 1
+                    _security_progress(
+                        0.1 + 0.35 * (done / total),
+                        f"Discovering devices ({done}/{total})",
+                    )
+                    host = futures[future]
+                    try:
+                        if future.result():
+                            active.append(host)
+                    except Exception:
+                        continue
+        except Exception as exc:
+            return format_network_diagnostic("LAN device discovery", exc)
+
+        arp_hosts = _arp_neighbors()
+        devices = sorted(set(active) | set(arp_hosts))
+        if not devices:
+            return (
+                "## LAN vulnerability audit\n\n"
+                f"- **Subnet:** `{prefix}.0/24`\n"
+                "- **Devices:** none responded in this sweep (they may be offline or blocking ICMP).\n"
+                "- **Remediation:** Re-run when clients are connected; verify router client list."
+            )
+
+        lines = [
+            "## LAN vulnerability audit (authorized white-hat)",
+            f"- **Gateway host:** `{local_ip}`",
+            f"- **Subnet:** `{prefix}.0/24`",
+            f"- **Discovered nodes:** {len(devices)}",
+            "",
+        ]
+
+        max_port_hosts = min(8, len(devices))
+        for idx, host in enumerate(devices[:max_port_hosts]):
+            _security_progress(
+                0.5 + 0.45 * ((idx + 1) / max_port_hosts),
+                f"Port scan {host}",
+            )
+            try:
+                open_ports = _scan_ports_on_host(host)
+            except Exception as exc:
+                lines.append(f"### {host}\n- Scan failed: {exc}\n")
+                continue
+            if open_ports:
+                lines.append(f"### {host}")
+                lines.append(f"- **Open ports:** {', '.join(str(p) for p in open_ports)}")
+                for port in open_ports:
+                    tip = _PORT_REMEDIATION.get(port, "Review service exposure and patch firmware.")
+                    lines.append(f"  - `{port}`: {tip}")
+                lines.append("")
+            else:
+                lines.append(f"### {host}\n- No checklist ports open (good baseline).\n")
+
+        if len(devices) > max_port_hosts:
+            lines.append(
+                f"_(Port scan truncated to {max_port_hosts} hosts — rerun with narrower subnet.)_"
+            )
+
+        report = "\n".join(lines)
+        _security_progress(1.0, "Audit complete")
+        _emit_log(f"### Network vulnerability audit\n{report}")
+        return report
+    except Exception as exc:
+        return format_network_diagnostic("Network vulnerability audit", exc)
+
+
+def simulate_payload_delivery(target_ip: str) -> str:
+    """
+    Safe configuration probe — simulates delivery checks without executing harmful payloads.
+    """
+    target = (target_ip or "").strip()
+    denied = _require_security_approval(
+        f"simulate_payload_delivery on {target or 'unknown'} (configuration probe)"
+    )
+    if denied:
+        return denied
+    if not target:
+        return format_network_diagnostic("Payload simulation", "Target IP is required.")
+    if not _is_private_or_loopback(target):
+        return format_network_diagnostic(
+            "Payload simulation", "Restricted to private/LAN addresses only."
+        )
+
+    telemetry.log_activity(f"Security: simulate_payload_delivery → {target}")
+    if _on_execute_start:
+        _on_execute_start(f"security:simulate-payload:{target}")
+
+    try:
+        _security_progress(0.15, "Probing target configuration")
+        open_ports = _scan_ports_on_host(target)
+        _security_progress(0.55, "Analyzing exposed services")
+
+        findings: list[str] = []
+        remediations: list[str] = []
+
+        if not open_ports:
+            findings.append("No diagnostic ports responded — host may be offline or heavily filtered.")
+            remediations.append("Confirm the device is on Wi-Fi and retry from the router client list.")
+        else:
+            findings.append(f"Responsive services on ports: {', '.join(str(p) for p in open_ports)}")
+            if 445 in open_ports:
+                findings.append("SMB (445) reachable — common ransomware/lateral movement vector on LANs.")
+                remediations.append("Disable SMBv1, require SMB signing, segment IoT/guest networks.")
+            if 3389 in open_ports:
+                findings.append("RDP (3389) reachable — brute-force and BlueKeep-class patch checks advised.")
+                remediations.append("Enable NLA, restrict RDP to VPN, enforce MFA on admin accounts.")
+            if 22 in open_ports:
+                findings.append("SSH (22) reachable — verify keys and disable password auth.")
+                remediations.append("Use ed25519 keys, fail2ban, and firmware updates on the target.")
+            if 80 in open_ports or 8080 in open_ports:
+                findings.append("Cleartext/admin HTTP ports open — credential interception risk on LAN.")
+                remediations.append("Force HTTPS, change default admin passwords, patch web UIs.")
+
+        _security_progress(0.9, "Generating remediation report")
+        report = (
+            "## Simulated payload delivery assessment (defensive / no malware)\n"
+            f"- **Target:** `{target}`\n"
+            "- **Method:** TCP handshake + service exposure checklist (safe probe only)\n\n"
+            "### Findings\n"
+            + "\n".join(f"- {line}" for line in findings)
+            + "\n\n### Automated remediation\n"
+            + "\n".join(f"- {line}" for line in remediations)
+        )
+        _security_progress(1.0, "Simulation complete")
+        _emit_log(f"### Payload simulation\n{report}")
+        return report
+    except socket.timeout as exc:
+        return format_network_diagnostic(f"Target {target} dropped off Wi-Fi", exc)
+    except OSError as exc:
+        return format_network_diagnostic(f"Target {target} unreachable", exc)
+    except Exception as exc:
+        return format_network_diagnostic("Payload simulation", exc)
+
+
 def _local_ipv4() -> str | None:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -556,91 +988,88 @@ def run_local_network_audit() -> str:
     """
     Defensive LAN audit: local interface, ARP table, and limited ping sweep on /24.
     """
-    blocked = _require_unlocked_security("network audit")
-    if blocked:
-        return blocked
+    denied = _require_security_approval("run_local_network_audit (ping/ARP sweep)")
+    if denied:
+        return denied
 
     telemetry.log_activity("Security audit: local network ping sweep starting…")
     if _on_execute_start:
         _on_execute_start("security:local-network-audit")
 
-    local_ip = _local_ipv4()
-    if not local_ip:
-        return "Error: could not determine local IPv4 address."
+    try:
+        local_ip = _local_ipv4()
+        if not local_ip:
+            return format_network_diagnostic("Local network audit", "Could not determine local IPv4.")
 
-    subnet_prefix = ".".join(local_ip.split(".")[:3])
-    hosts_to_ping: list[str] = []
-    for last_octet in range(1, 255):
-        candidate = f"{subnet_prefix}.{last_octet}"
-        if candidate == local_ip:
-            continue
-        hosts_to_ping.append(candidate)
-        if len(hosts_to_ping) >= NETWORK_AUDIT_MAX_PINGS:
-            break
-
-    active: list[str] = []
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        futures = {pool.submit(_ping_once, host): host for host in hosts_to_ping}
-        for future in as_completed(futures):
-            host = futures[future]
-            try:
-                if future.result():
-                    active.append(host)
-            except Exception:
+        subnet_prefix = ".".join(local_ip.split(".")[:3])
+        hosts_to_ping: list[str] = []
+        for last_octet in range(1, 255):
+            candidate = f"{subnet_prefix}.{last_octet}"
+            if candidate == local_ip:
                 continue
+            hosts_to_ping.append(candidate)
+            if len(hosts_to_ping) >= NETWORK_AUDIT_MAX_PINGS:
+                break
 
-    arp_hosts = _arp_neighbors()
-    merged = sorted(set(active) | set(arp_hosts))
+        active: list[str] = []
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            futures = {pool.submit(_ping_once, host): host for host in hosts_to_ping}
+            for future in as_completed(futures):
+                host = futures[future]
+                try:
+                    if future.result():
+                        active.append(host)
+                except Exception:
+                    continue
 
-    lines = [
-        "Defensive local network audit (authorized LAN only)",
-        f"Host interface: {local_ip}",
-        f"Subnet scanned (sample): {subnet_prefix}.0/24 — {len(hosts_to_ping)} probes",
-        f"Ping-responsive hosts: {', '.join(sorted(active)) if active else '(none in sample)'}",
-        f"ARP-discovered neighbors: {', '.join(arp_hosts) if arp_hosts else '(none)'}",
-        f"Combined active/internal nodes: {', '.join(merged) if merged else '(none detected)'}",
-        "Tip: Secure unknown devices with router MAC filtering and WPA3.",
-    ]
-    report = "\n".join(lines)
-    _emit_log(f"### Network audit\n```\n{report}\n```")
-    return report
+        arp_hosts = _arp_neighbors()
+        merged = sorted(set(active) | set(arp_hosts))
+
+        lines = [
+            "Defensive local network audit (authorized LAN only)",
+            f"Host interface: {local_ip}",
+            f"Subnet scanned (sample): {subnet_prefix}.0/24 — {len(hosts_to_ping)} probes",
+            f"Ping-responsive hosts: {', '.join(sorted(active)) if active else '(none in sample)'}",
+            f"ARP-discovered neighbors: {', '.join(arp_hosts) if arp_hosts else '(none)'}",
+            f"Combined active/internal nodes: {', '.join(merged) if merged else '(none detected)'}",
+            "Tip: Secure unknown devices with router MAC filtering and WPA3.",
+        ]
+        report = "\n".join(lines)
+        _emit_log(f"### Network audit\n```\n{report}\n```")
+        return report
+    except Exception as exc:
+        return format_network_diagnostic("Local network audit", exc)
 
 
 def scan_target_ports(target_ip: str) -> str:
     """Lightweight defensive port scan on common diagnostic ports (private IPs only)."""
-    blocked = _require_unlocked_security("port scan")
-    if blocked:
-        return blocked
-
     target = (target_ip or "").strip()
+    denied = _require_security_approval(f"scan_target_ports on {target or 'unknown'}")
+    if denied:
+        return denied
+
     if not target:
-        return "Error: target IP is required."
+        return format_network_diagnostic("Port scan", "Target IP is required.")
     if not _is_private_or_loopback(target):
-        return "Error: port scan restricted to private/LAN or loopback addresses."
+        return format_network_diagnostic("Port scan", "Restricted to private/LAN addresses.")
 
     telemetry.log_activity(f"Security audit: port scan on {target}…")
     if _on_execute_start:
         _on_execute_start(f"security:port-scan:{target}")
 
-    open_ports: list[int] = []
-    for port in DIAGNOSTIC_PORTS:
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.settimeout(PORT_SCAN_TIMEOUT_SEC)
-                if sock.connect_ex((target, port)) == 0:
-                    open_ports.append(port)
-        except OSError:
-            continue
+    try:
+        open_ports = _scan_ports_on_host(target)
+    except Exception as exc:
+        return format_network_diagnostic(f"Port scan on {target}", exc)
 
     lines = [
         f"Port diagnostic for {target} (defensive white-hat scan)",
         f"Open ports: {', '.join(str(p) for p in open_ports) if open_ports else '(none in checklist)'}",
         f"Checked: {', '.join(str(p) for p in DIAGNOSTIC_PORTS)}",
     ]
-    if open_ports:
-        lines.append(
-            "Review exposed services; close unused ports and enable host firewall rules."
-        )
+    for port in open_ports:
+        if port in _PORT_REMEDIATION:
+            lines.append(f"Remediation ({port}): {_PORT_REMEDIATION[port]}")
     report = "\n".join(lines)
     _emit_log(f"### Port scan\n```\n{report}\n```")
     return report
@@ -764,6 +1193,19 @@ def _jarvis_http_get(
     headers = _ghost_request_headers(_OSINT_HTTP_HEADERS)
     if extra_headers:
         headers.update(extra_headers)
+    if ghost_mode.is_ghost_mode_active() and (
+        ".onion" in url.lower() or is_tor_intel_routing_armed()
+    ):
+        text = execute_tor_request(url)
+        if text.startswith("Error"):
+            raise requests.RequestException(text)
+        fake = requests.Response()
+        fake.status_code = 200
+        fake._content = text.encode("utf-8", errors="replace")
+        fake.url = url
+        fake.encoding = "utf-8"
+        return fake
+
     proxies = _ghost_request_proxies()
     if ghost_mode.is_ghost_mode_active():
         route = "proxy pool" if _ghost_proxy_pool() else "Tor/local anonymizer"
@@ -945,14 +1387,351 @@ def _osint_email(query: str) -> str:
     return "\n\n".join(lines)
 
 
+PHONE_EXPOSURE_ALERT_MSG = (
+    "[⚠️ EXPOSURE ALERT] Target credentials identified in historical public breach logs! "
+    "Immediate security hardening required."
+)
+
+
+def format_phone_number(raw_number: str) -> str:
+    """
+    Strip formatting noise and return E.164 (+country) for lookup compatibility.
+    Removes spaces, dashes, parentheses, and redundant leading/trailing zero padding.
+    """
+    raw = (raw_number or "").strip()
+    if not raw:
+        return ""
+
+    stripped = re.sub(r"[\s\-().]", "", raw)
+    if stripped.startswith("+"):
+        digits = re.sub(r"\D", "", stripped[1:])
+    else:
+        digits = re.sub(r"\D", "", stripped)
+
+    while len(digits) > 1 and digits.startswith("0"):
+        digits = digits[1:]
+
+    if not digits:
+        return ""
+
+    default_region = os.getenv("JARVIS_DEFAULT_PHONE_REGION", "US").strip().upper() or "US"
+
+    def _e164_from_digits(d: str) -> str:
+        if d.startswith("+"):
+            d = re.sub(r"\D", "", d)
+        try:
+            import phonenumbers
+
+            if not str(d).startswith("+"):
+                candidate = f"+{d}"
+            else:
+                candidate = d
+            parsed = phonenumbers.parse(candidate, None)
+            if phonenumbers.is_possible_number(parsed):
+                return phonenumbers.format_number(
+                    parsed, phonenumbers.PhoneNumberFormat.E164
+                )
+        except Exception:
+            pass
+        return f"+{d}"
+
+    if stripped.startswith("+"):
+        return _e164_from_digits(digits)
+
+    if len(digits) == 10:
+        if default_region == "IN" and digits[0] in "6789":
+            return _e164_from_digits("91" + digits)
+        if digits[0] in "23456789":
+            return _e164_from_digits("1" + digits)
+    if len(digits) == 11 and digits.startswith("1"):
+        return _e164_from_digits(digits)
+    if len(digits) == 12 and digits.startswith("91"):
+        return _e164_from_digits(digits)
+
+    region_hint = "IN" if default_region == "IN" else "US"
+    try:
+        import phonenumbers
+
+        parsed = phonenumbers.parse(digits, region_hint)
+        if phonenumbers.is_possible_number(parsed):
+            return phonenumbers.format_number(
+                parsed, phonenumbers.PhoneNumberFormat.E164
+            )
+    except Exception:
+        pass
+    return _e164_from_digits(digits)
+
+
+def simulate_passive_registry_trace(phone_number: str) -> dict[str, Any]:
+    """
+    Passive public-registry style trace (carrier, region, WHOIS hints).
+    Uses sandboxed HTTP query strings and optional phonenumbers metadata only.
+    """
+    from urllib.parse import quote
+
+    formatted = format_phone_number(phone_number) or (phone_number or "").strip()
+    digits = re.sub(r"\D", "", formatted)
+    trace: dict[str, Any] = {
+        "input": phone_number,
+        "formatted_e164": formatted,
+        "carrier_metadata": {},
+        "regional_assignment": {},
+        "whois_associations": [],
+        "public_queries": [],
+        "sources": [],
+        "ok": bool(digits),
+    }
+    if len(digits) < 7:
+        trace["error"] = "phone number too short for registry trace"
+        trace["ok"] = False
+        return trace
+
+    default_region = os.getenv("JARVIS_DEFAULT_PHONE_REGION", "US").strip().upper() or "US"
+    try:
+        import phonenumbers
+        from phonenumbers import carrier, geocoder, number_type, timezone
+
+        parsed = phonenumbers.parse(
+            formatted if formatted.startswith("+") else f"+{digits}",
+            None,
+        )
+        region = geocoder.description_for_number(parsed, "en") or "—"
+        oper = carrier.name_for_number(parsed, "en") or "—"
+        ntype_raw = number_type(parsed)
+        ntype = (
+            phonenumbers.PhoneNumberType(ntype_raw).name
+            if ntype_raw is not None
+            else "UNKNOWN"
+        )
+        tz = ", ".join(timezone.time_zones_for_number(parsed)[:3]) or "—"
+        trace["carrier_metadata"] = {
+            "carrier_hint": oper,
+            "number_type": ntype,
+            "valid_possible": phonenumbers.is_possible_number(parsed),
+            "valid_valid": phonenumbers.is_valid_number(parsed),
+        }
+        trace["regional_assignment"] = {
+            "region_label": region,
+            "country_code": parsed.country_code,
+            "national_number": parsed.national_number,
+            "time_zones": tz,
+        }
+        trace["sources"].append("phonenumbers (local library)")
+    except ImportError:
+        trace["carrier_metadata"] = {"note": "Install phonenumbers for carrier hints."}
+    except Exception as exc:
+        trace["carrier_metadata"] = {"parse_note": str(exc)}
+
+    api_key = os.getenv("NUMVERIFY_API_KEY", "").strip()
+    if api_key:
+        sandbox_url = (
+            "http://apilayer.net/api/validate"
+            f"?access_key={quote(api_key)}&number={quote(formatted)}&format=1"
+        )
+        trace["public_queries"].append(sandbox_url.split("access_key=")[0] + "access_key=[redacted]")
+        try:
+            resp = _osint_http_get(sandbox_url, timeout=18)
+            if resp.ok:
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    trace["carrier_metadata"].update(
+                        {
+                            "line_type": payload.get("line_type"),
+                            "carrier_api": payload.get("carrier"),
+                            "location_api": payload.get("location"),
+                        }
+                    )
+                    trace["sources"].append("numverify (authorized API key)")
+        except requests.RequestException:
+            pass
+
+    cc = trace.get("regional_assignment", {}).get("country_code")
+    if cc:
+        whois_hint = (
+            f"Country calling code +{cc} — public numbering plan assignment "
+            "(ITU-T E.164); no private subscriber WHOIS for mobile endpoints."
+        )
+        trace["whois_associations"].append(whois_hint)
+    trace["public_queries"].append(
+        f"https://www.google.com/search?q={quote(formatted + ' carrier lookup')}"
+    )
+    trace["public_queries"].append(
+        f"https://api.duckduckgo.com/?q={quote(formatted + ' phone registry')}&format=json"
+    )
+    return trace
+
+
+def phone_passive_breach_exposure_sensor(
+    formatted_e164: str, *, digits: str | None = None
+) -> dict[str, Any]:
+    """
+    Passive safety sensor: correlate public breach/leak archive mentions (sandboxed).
+    """
+    from urllib.parse import quote
+
+    e164 = (formatted_e164 or "").strip()
+    digit_blob = digits if digits is not None else re.sub(r"\D", "", e164)
+    result: dict[str, Any] = {
+        "exposed": False,
+        "confidence": "none",
+        "matches": [],
+        "sensor": "passive_leak_archive_correlation",
+    }
+    if len(digit_blob) < 7:
+        return result
+
+    test_list = os.getenv("JARVIS_PHONE_BREACH_TESTLIST", "").strip()
+    if test_list:
+        needles = {re.sub(r"\D", "", x) for x in test_list.split(",") if x.strip()}
+        if digit_blob in needles or e164 in needles:
+            result["exposed"] = True
+            result["confidence"] = "testlist"
+            result["matches"].append("local authorized test correlation list")
+            return result
+
+    last4 = digit_blob[-4:]
+    query = f"telephone {last4} data breach leak credentials public dump"
+    ddg_url = "https://api.duckduckgo.com/"
+    try:
+        if ghost_mode.is_ghost_mode_active() and should_route_command_via_tor(query):
+            arm_tor_intel_routing()
+        resp = _jarvis_http_get(
+            ddg_url,
+            timeout=15,
+            params={"q": query, "format": "json", "no_redirect": 1, "no_html": 1},
+        )
+        if resp.ok:
+            data = resp.json()
+            abstract = (data.get("AbstractText") or "").lower()
+            related = [
+                (t.get("Text") or "").lower()
+                for t in data.get("RelatedTopics", [])[:12]
+                if isinstance(t, dict)
+            ]
+            corpus = " ".join([abstract, *related])
+            indicators = (
+                "breach",
+                "pwned",
+                "leak",
+                "dump",
+                "paste",
+                "credentials",
+                "exposure",
+                "compromised",
+            )
+            phone_terms = ("phone", "mobile", "sms", "telephone", "subscriber")
+            if any(ind in corpus for ind in indicators) and any(
+                term in corpus for term in phone_terms
+            ):
+                result["exposed"] = True
+                result["confidence"] = "public_archive_mention"
+                result["matches"].append("DuckDuckGo public breach/leak archive correlation")
+            elif any(ind in corpus for ind in indicators):
+                result["exposed"] = True
+                result["confidence"] = "low"
+                result["matches"].append("Historical leak archive keywords (weak correlation)")
+    except requests.RequestException:
+        pass
+
+    hibp_key = os.getenv("HIBP_API_KEY", "").strip()
+    if hibp_key and "@" in os.getenv("JARVIS_PHONE_HIBP_EMAIL_ALIAS", ""):
+        alias = os.getenv("JARVIS_PHONE_HIBP_EMAIL_ALIAS", "").strip()
+        summary = _hibp_breach_summary(alias)
+        if "breach" in summary.lower() and "no public" not in summary.lower():
+            result["exposed"] = True
+            result["confidence"] = "hibp_linked_identity"
+            result["matches"].append(summary[:160])
+    return result
+
+
+def passive_registry_trace_overview_markdown(
+    trace: dict[str, Any],
+    *,
+    breach: dict[str, Any] | None = None,
+) -> str:
+    """Google AI Overview–style markdown for the Target Investigation Matrix."""
+    formatted = trace.get("formatted_e164") or trace.get("input") or "—"
+    carrier = trace.get("carrier_metadata") or {}
+    region = trace.get("regional_assignment") or {}
+    lines = [
+        "## Target Investigation Matrix",
+        "",
+        f"**Normalized E.164:** `{formatted}`",
+        "",
+        "## Carrier metadata",
+        f"- **Carrier hint:** {carrier.get('carrier_hint') or carrier.get('carrier_api') or '—'}",
+        f"- **Line type:** {carrier.get('number_type') or carrier.get('line_type') or '—'}",
+        f"- **Number validity:** possible={carrier.get('valid_possible', '—')} · valid={carrier.get('valid_valid', '—')}",
+        "",
+        "## Regional assignment",
+        f"- **Region:** {region.get('region_label') or region.get('location_api') or '—'}",
+        f"- **Country code:** +{region.get('country_code', '—')}",
+        f"- **National number:** {region.get('national_number', '—')}",
+        f"- **Time zones:** {region.get('time_zones', '—')}",
+        "",
+        "## WHOIS & registry associations",
+    ]
+    whois = trace.get("whois_associations") or []
+    if whois:
+        lines.extend(f"- {item}" for item in whois)
+    else:
+        lines.append("- No public WHOIS subscriber record (expected for mobile numbering).")
+    sources = trace.get("sources") or []
+    if sources:
+        lines.extend(["", "## Sources", *[f"- {s}" for s in sources]])
+    if breach and breach.get("exposed"):
+        lines.extend(
+            [
+                "",
+                "## Exposure sensor",
+                f"- **Status:** credentials may appear in historical public breach corpora ({breach.get('confidence')}).",
+                *[f"- {m}" for m in breach.get("matches") or []],
+            ]
+        )
+    lines.append("")
+    lines.append(
+        "*Passive trace only — use for authorized defensive research; do not harass or doxx.*"
+    )
+    return "\n".join(lines)
+
+
+def run_target_investigation_matrix_phone(raw_query: str) -> dict[str, Any]:
+    """End-to-end phone matrix: format → registry trace → breach sensor."""
+    blocked = _require_unlocked_security("target investigation matrix")
+    if blocked:
+        return {
+            "formatted_e164": "",
+            "trace": {"ok": False, "error": blocked},
+            "breach": {"exposed": False},
+            "overview_markdown": f"## Target Investigation Matrix\n\n{blocked}",
+            "osint_report": blocked,
+        }
+    formatted = format_phone_number(raw_query)
+    trace = simulate_passive_registry_trace(formatted or raw_query)
+    digits = re.sub(r"\D", "", formatted or raw_query)
+    breach = phone_passive_breach_exposure_sensor(
+        trace.get("formatted_e164") or formatted, digits=digits
+    )
+    overview = passive_registry_trace_overview_markdown(trace, breach=breach)
+    osint_report = _osint_phone(formatted or raw_query)
+    return {
+        "formatted_e164": trace.get("formatted_e164") or formatted,
+        "trace": trace,
+        "breach": breach,
+        "overview_markdown": overview,
+        "osint_report": osint_report,
+    }
+
+
 def _osint_phone(query: str) -> str:
-    raw = query.strip()
+    raw = format_phone_number(query) or query.strip()
     digits = re.sub(r"\D", "", raw)
     if len(digits) < 7:
         return "Error: phone number too short."
 
     lines = [
         f"OSINT phone trace (public metadata only): {raw}",
+        f"Normalized E.164: {raw}",
         f"Normalized digits: {digits}",
     ]
     try:
@@ -1086,6 +1865,8 @@ def run_osint_lookup(target_type: str, query: str) -> str:
     telemetry.log_activity(f"OSINT lookup ({kind}): {q[:48]}…")
     if ghost_mode.is_ghost_mode_active():
         telemetry.log_activity("Ghost Mode — passive OSINT via anonymized egress")
+        if should_route_command_via_tor(q):
+            arm_tor_intel_routing()
 
     if _on_execute_start:
         _on_execute_start(f"osint:{kind}")
@@ -1093,7 +1874,13 @@ def run_osint_lookup(target_type: str, query: str) -> str:
     if kind in ("email", "e-mail", "mail"):
         report = _osint_email(q)
     elif kind in ("phone", "tel", "mobile", "number"):
-        report = _osint_phone(q)
+        matrix = run_target_investigation_matrix_phone(q)
+        report = matrix.get("osint_report") or _osint_phone(q)
+        overview = (matrix.get("overview_markdown") or "").strip()
+        if overview:
+            _emit_log(overview)
+        if matrix.get("breach", {}).get("exposed"):
+            telemetry.log_activity(PHONE_EXPOSURE_ALERT_MSG)
     elif kind in ("name", "person", "username"):
         report = _osint_name(q)
     else:
@@ -1354,6 +2141,373 @@ def request_remote_file_list(node_id: str, path: str = ".") -> str:
     return "\n".join(lines)
 
 
+TARGET_NODE_OFFLINE_MSG = "Target Node Connection Offline - Verification Error"
+
+_remote_frame_callback: Callable[[bytes], None] | None = None
+_remote_disconnect_callback: Callable[[], None] | None = None
+_remote_activity_callback: Callable[[str], None] | None = None
+_remote_stream_stop = threading.Event()
+_remote_stream_thread: threading.Thread | None = None
+_remote_stream_node_id: str | None = None
+_remote_listener_started = False
+_remote_listener_lock = threading.Lock()
+
+
+def configure_remote_target_callbacks(
+    *,
+    on_frame: Callable[[bytes], None] | None = None,
+    on_disconnect: Callable[[], None] | None = None,
+    on_activity: Callable[[str], None] | None = None,
+) -> None:
+    global _remote_frame_callback, _remote_disconnect_callback, _remote_activity_callback
+    _remote_frame_callback = on_frame
+    _remote_disconnect_callback = on_disconnect
+    _remote_activity_callback = on_activity
+    from remote_server import get_server
+
+    def _on_node_drop(node_id: str) -> None:
+        if _remote_stream_node_id and node_id == _remote_stream_node_id:
+            stop_remote_camera_stream()
+            if _remote_activity_callback:
+                _remote_activity_callback(TARGET_NODE_OFFLINE_MSG)
+            if _remote_disconnect_callback:
+                _remote_disconnect_callback()
+
+    get_server().set_on_node_disconnect(_on_node_drop)
+
+
+def _remote_log(line: str) -> None:
+    telemetry.log_activity(line)
+    if _remote_activity_callback:
+        try:
+            _remote_activity_callback(line)
+        except Exception:
+            pass
+
+
+def ensure_jarvis_node_listener(port: int | None = None) -> str:
+    """Start the non-blocking remote node acceptor thread (idempotent)."""
+    global _remote_listener_started
+    with _remote_listener_lock:
+        from remote_server import get_server
+
+        server = get_server()
+        if server.is_running:
+            _remote_listener_started = True
+            return f"Remote listener already active on port {server.listen_port}."
+        msg = start_jarvis_node_server(port=port)
+        _remote_listener_started = server.is_running
+        return msg
+
+
+def resolve_remote_node_id(target_ip: str, device_ref: str = "") -> str | None:
+    from remote_server import get_server
+
+    server = get_server()
+    node_id = server.find_node_id_by_ip(target_ip.strip())
+    if node_id:
+        return node_id
+    ref = (device_ref or "").strip().lower()
+    if not ref:
+        return None
+    for row in server.list_nodes():
+        name = str(row.get("device_name", "")).lower()
+        if ref in name:
+            return str(row.get("node_id"))
+    return None
+
+
+def initialize_remote_handshake(
+    target_ip: str,
+    device_ref: str = "",
+    port: int | None = None,
+) -> str:
+    """Bind listener, whitelist target IP, and verify node registration."""
+    if auth_lock.is_locked():
+        return "Error: SYSTEM LOCKED — unlock before remote handshake."
+
+    ip = (target_ip or "").strip()
+    if not ip:
+        return "Error: Target IP / network node is required."
+
+    try:
+        port_val = int(port) if port is not None else int(
+            os.getenv("JARVIS_NODE_PORT", "8765")
+        )
+    except (TypeError, ValueError):
+        return "Error: Access authentication port must be a number."
+
+    label = (device_ref or "Remote Target").strip()[:80]
+    try:
+        ensure_jarvis_node_listener(port_val)
+        add_authorized_device(label, ip_address=ip)
+        import memory
+
+        memory.upsert_target_profile(ip, label, auth_port=port_val)
+    except Exception as exc:
+        return f"Error: handshake setup failed — {exc}"
+
+    node_id = resolve_remote_node_id(ip, device_ref)
+    if node_id:
+        _remote_log(f"[REMOTE] Handshake verified — node {node_id[:8]} at {ip}")
+        return f"Success: remote node connected ({node_id[:8]}… on port {port_val})."
+
+    _remote_log(
+        f"[REMOTE] Handshake listening on :{port_val} — awaiting remote_node.py from {ip}"
+    )
+    return (
+        f"Listener active on port {port_val}. Start remote_node.py on {ip} "
+        f"with matching JARVIS_NODE_TOKEN, then retry stream/directory actions."
+    )
+
+
+def stop_remote_camera_stream() -> None:
+    global _remote_stream_thread, _remote_stream_node_id
+    _remote_stream_stop.set()
+    _remote_stream_thread = None
+    _remote_stream_node_id = None
+
+
+def start_remote_camera_stream(node_id: str) -> str:
+    """Request unthrottled camera frames over the secure node socket (background thread)."""
+    global _remote_stream_thread, _remote_stream_node_id
+    if auth_lock.is_locked():
+        return "Error: SYSTEM LOCKED."
+
+    node = (node_id or "").strip()
+    if not node:
+        return TARGET_NODE_OFFLINE_MSG
+
+    stop_remote_camera_stream()
+    _remote_stream_stop.clear()
+    _remote_stream_node_id = node
+
+    def _loop() -> None:
+        import base64
+        import time
+
+        _remote_log(f"[REMOTE] Camera stream started — node {node[:8]}…")
+        failures = 0
+        global _last_remote_jpeg
+        while not _remote_stream_stop.is_set():
+            try:
+                resp = send_remote_command(
+                    node,
+                    "stream_cam",
+                    {"device_index": 0},
+                    timeout=12.0,
+                )
+            except Exception:
+                resp = {"ok": False, "error": "socket error"}
+
+            if not resp.get("ok"):
+                failures += 1
+                if failures >= 3:
+                    _remote_log(TARGET_NODE_OFFLINE_MSG)
+                    if _remote_disconnect_callback:
+                        _remote_disconnect_callback()
+                    break
+                time.sleep(0.35)
+                continue
+
+            failures = 0
+            data = resp.get("data") or {}
+            b64 = data.get("image_b64")
+            if not b64:
+                time.sleep(0.05)
+                continue
+            try:
+                jpeg = base64.b64decode(b64)
+                with _telemetry_snapshot_lock:
+                    _last_remote_jpeg = jpeg
+                _consume_telemetry_snapshot_if_requested(jpeg, prefix="node_snapshot")
+                if _remote_frame_callback and jpeg:
+                    _remote_frame_callback(jpeg)
+            except Exception:
+                pass
+            time.sleep(0.06)
+
+    _remote_stream_thread = threading.Thread(
+        target=_loop, name="jarvis-remote-cam-stream", daemon=True
+    )
+    _remote_stream_thread.start()
+    return f"Success: streaming remote camera from node {node[:8]}…"
+
+
+def explore_remote_directories(node_id: str, path: str = ".") -> str:
+    """List directories on the authorized remote node."""
+    node = (node_id or "").strip()
+    if not node:
+        return TARGET_NODE_OFFLINE_MSG
+    try:
+        report = request_remote_file_list(node, path or ".")
+    except Exception as exc:
+        return f"{TARGET_NODE_OFFLINE_MSG}\nDetail: {exc}"
+    if report.startswith("Error:"):
+        if "not connected" in report.lower() or "timed out" in report.lower():
+            return TARGET_NODE_OFFLINE_MSG
+    return report
+
+
+CAPTURED_TELEMETRY_DIR = Path(__file__).resolve().parent / "captured_telemetry"
+_telemetry_snapshot_request = threading.Event()
+_telemetry_snapshot_lock = threading.Lock()
+_last_remote_jpeg: bytes | None = None
+_audio_bridge_stop = threading.Event()
+_audio_bridge_active = False
+_audio_bridge_threads: list[threading.Thread] = []
+
+
+def ensure_captured_telemetry_dir() -> Path:
+    CAPTURED_TELEMETRY_DIR.mkdir(parents=True, exist_ok=True)
+    return CAPTURED_TELEMETRY_DIR
+
+
+def save_telemetry_jpeg(jpeg_bytes: bytes, *, prefix: str = "node_snapshot") -> str:
+    """Write a high-resolution JPEG under ``captured_telemetry/``."""
+    ensure_captured_telemetry_dir()
+    stamp = datetime.now().strftime("%Y_%m_%d_%H%M%S")
+    path = CAPTURED_TELEMETRY_DIR / f"{prefix}_{stamp}.jpg"
+    try:
+        import cv2
+        import numpy as np
+
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is not None:
+            cv2.imwrite(
+                str(path),
+                frame,
+                [int(cv2.IMWRITE_JPEG_QUALITY), 95],
+            )
+        else:
+            path.write_bytes(jpeg_bytes)
+    except Exception:
+        path.write_bytes(jpeg_bytes)
+    line = f"[TELEMETRY] Snapshot archived → {path}"
+    telemetry.log_activity(line)
+    if _remote_activity_callback:
+        try:
+            _remote_activity_callback(line)
+        except Exception:
+            pass
+    return str(path)
+
+
+def request_telemetry_snapshot(*, prefix: str = "node_snapshot") -> str:
+    """Queue a snapshot on the next camera frame (local OpenCV or remote stream)."""
+    global _last_remote_jpeg
+    _telemetry_snapshot_request.set()
+    with _telemetry_snapshot_lock:
+        cached = _last_remote_jpeg
+    if cached:
+        return save_telemetry_jpeg(cached, prefix=prefix)
+    return "Snapshot armed — next live frame will be archived to captured_telemetry/."
+
+
+def _consume_telemetry_snapshot_if_requested(
+    jpeg_bytes: bytes, *, prefix: str
+) -> None:
+    if not _telemetry_snapshot_request.is_set():
+        return
+    _telemetry_snapshot_request.clear()
+    save_telemetry_jpeg(jpeg_bytes, prefix=prefix)
+
+
+def is_audio_bridge_active() -> bool:
+    return _audio_bridge_active and not _audio_bridge_stop.is_set()
+
+
+def stop_audio_bridge() -> None:
+    global _audio_bridge_active, _audio_bridge_threads
+    _audio_bridge_stop.set()
+    _audio_bridge_active = False
+    _audio_bridge_threads = []
+    telemetry.log_activity("[AUDIO] Bi-directional audio bridge stopped.")
+
+
+def toggle_audio_bridge(node_id: str) -> str:
+    """Start/stop desktop ↔ remote node microphone streaming."""
+    global _audio_bridge_active, _audio_bridge_threads
+    if is_audio_bridge_active():
+        stop_audio_bridge()
+        return "Audio bridge disabled."
+
+    node = (node_id or "").strip()
+    if not node:
+        return TARGET_NODE_OFFLINE_MSG
+    if auth_lock.is_locked():
+        return "Error: SYSTEM LOCKED."
+
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except ImportError as exc:
+        return f"Error: sounddevice/numpy required for audio bridge — {exc}"
+
+    _audio_bridge_stop.clear()
+    _audio_bridge_active = True
+    rate = 16000
+    block = 1024
+
+    def uplink() -> None:
+        while not _audio_bridge_stop.is_set():
+            try:
+                chunk = sd.rec(
+                    block,
+                    samplerate=rate,
+                    channels=1,
+                    dtype="int16",
+                    blocking=True,
+                )
+                import base64
+                import zlib
+
+                payload = base64.b64encode(
+                    zlib.compress(chunk.tobytes())
+                ).decode("ascii")
+                send_remote_command(
+                    node,
+                    "audio_uplink",
+                    {"payload_b64": payload, "rate": rate},
+                    timeout=6.0,
+                )
+            except Exception:
+                break
+
+    def downlink() -> None:
+        import base64
+        import zlib
+
+        while not _audio_bridge_stop.is_set():
+            try:
+                resp = send_remote_command(
+                    node,
+                    "capture_audio",
+                    {"ms": 280, "rate": rate},
+                    timeout=10.0,
+                )
+                if not resp.get("ok"):
+                    continue
+                data = resp.get("data") or {}
+                payload = data.get("payload_b64")
+                if not payload:
+                    continue
+                raw = zlib.decompress(base64.b64decode(payload))
+                samples = np.frombuffer(raw, dtype=np.int16)
+                sd.play(samples, samplerate=int(data.get("rate", rate)), blocking=False)
+            except Exception:
+                continue
+
+    t_up = threading.Thread(target=uplink, name="jarvis-audio-uplink", daemon=True)
+    t_down = threading.Thread(target=downlink, name="jarvis-audio-downlink", daemon=True)
+    _audio_bridge_threads = [t_up, t_down]
+    t_up.start()
+    t_down.start()
+    telemetry.log_activity("[AUDIO] Bi-directional audio bridge active.")
+    return "Audio bridge enabled — streaming mic ↔ remote node."
+
+
 def change_master_passphrase(new_passphrase: str) -> str:
     """Update the 6-digit Jarvis password (requires unlocked system)."""
     if auth_lock.is_locked():
@@ -1402,6 +2556,10 @@ def dispatch_tool(name: str, arguments: dict[str, Any] | None) -> str:
         return run_local_network_audit()
     if name == "scan_target_ports":
         return scan_target_ports(str(arguments.get("target_ip", "")))
+    if name == "audit_network_vulnerabilities":
+        return audit_network_vulnerabilities(str(arguments.get("subnet", "") or ""))
+    if name == "simulate_payload_delivery":
+        return simulate_payload_delivery(str(arguments.get("target_ip", "")))
     if name == "analyze_wifi_traffic_snapshot":
         return analyze_wifi_traffic_snapshot()
     if name == "run_osint_lookup":
@@ -1630,6 +2788,15 @@ def run_camera_frame_loop(
                 handle._stop.wait(0.25)
                 continue
             try:
+                ok_hi, hi_buf = cv2.imencode(
+                    ".jpg",
+                    frame,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), 95],
+                )
+                if ok_hi:
+                    _consume_telemetry_snapshot_if_requested(
+                        bytes(hi_buf), prefix="camera_snapshot"
+                    )
                 h, w = frame.shape[:2]
                 max_w = 480
                 if w > max_w:

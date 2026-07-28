@@ -47,6 +47,9 @@ class UniverseAnimEngine:
         self._stop = threading.Event()
         self._visual: UniverseVisualState = "IDLE"
         self._system_strained = False
+        self._background_op = False
+        self._bg_progress = 0.0
+        self._bg_label = ""
         self._snapshot: dict = {
             "angles": [0.0, 0.0, 0.0],
             "pulse": 0.35,
@@ -54,6 +57,9 @@ class UniverseAnimEngine:
             "voice_amp": 0.0,
             "wave_t": 0.0,
             "system_strained": False,
+            "background_op": False,
+            "bg_progress": 0.0,
+            "bg_label": "",
         }
         self._thread = threading.Thread(target=self._loop, name="universe-anim", daemon=True)
 
@@ -72,6 +78,14 @@ class UniverseAnimEngine:
         with self._lock:
             self._system_strained = bool(strained)
 
+    def set_background_operation(
+        self, active: bool, *, progress: float = 0.0, label: str = ""
+    ) -> None:
+        with self._lock:
+            self._background_op = bool(active)
+            self._bg_progress = max(0.0, min(1.0, float(progress)))
+            self._bg_label = (label or "").strip()
+
     def snapshot(self) -> dict:
         with self._lock:
             return {
@@ -81,6 +95,9 @@ class UniverseAnimEngine:
                 "voice_amp": float(self._snapshot["voice_amp"]),
                 "wave_t": float(self._snapshot["wave_t"]),
                 "system_strained": bool(self._snapshot["system_strained"]),
+                "background_op": bool(self._snapshot["background_op"]),
+                "bg_progress": float(self._snapshot["bg_progress"]),
+                "bg_label": str(self._snapshot["bg_label"]),
             }
 
     def _loop(self) -> None:
@@ -90,6 +107,8 @@ class UniverseAnimEngine:
             with self._lock:
                 visual = self._visual
                 strained = self._system_strained
+                bg_op = self._background_op
+                bg_progress = self._bg_progress
             voice = VoiceHologramFeed.read()
             if voice < 0.02 and visual != "PROCESSING":
                 VoiceHologramFeed.decay(0.88)
@@ -98,15 +117,16 @@ class UniverseAnimEngine:
             if visual == "LOCKED":
                 speeds = (0.08, 0.12, 0.16)
                 pulse = 0.45 + 0.55 * math.sin(t * 3.2)
-            elif visual == "PROCESSING" or voice > 0.05:
-                speeds = (2.8, 3.6, 4.4)
-                pulse = 0.55 + 0.45 * math.sin(t * 10.0)
+            elif bg_op or visual == "PROCESSING" or voice > 0.05:
+                boost = 1.0 + (0.65 * bg_progress if bg_op else 0.0)
+                speeds = (2.8 * boost, 3.6 * boost, 4.4 * boost)
+                pulse = 0.55 + 0.45 * math.sin(t * (10.0 + 6.0 * bg_progress))
             else:
                 speeds = (0.18, 0.26, 0.34)
                 pulse = 0.25 + 0.15 * math.sin(t * 1.4)
 
             angles = [(t * speed) % (2 * math.pi) for speed in speeds]
-            wave_t = t * (6.0 + voice * 18.0)
+            wave_t = t * (6.0 + voice * 18.0 + (8.0 if bg_op else 0.0))
             with self._lock:
                 self._snapshot = {
                     "angles": angles,
@@ -115,6 +135,9 @@ class UniverseAnimEngine:
                     "voice_amp": voice,
                     "wave_t": wave_t,
                     "system_strained": strained,
+                    "background_op": bg_op,
+                    "bg_progress": bg_progress,
+                    "bg_label": self._bg_label,
                 }
             time.sleep(1 / 60.0)
 
@@ -152,6 +175,13 @@ class UniverseCoreWidget(ctk.CTkFrame):
 
     def set_system_strain(self, strained: bool) -> None:
         self._engine.set_system_strained(strained)
+
+    def set_background_operation(
+        self, active: bool, *, progress: float = 0.0, label: str = ""
+    ) -> None:
+        self._engine.set_background_operation(active, progress=progress, label=label)
+        if active:
+            self._engine.set_visual_state("PROCESSING")
 
     def _tick(self) -> None:
         if not self.winfo_exists():

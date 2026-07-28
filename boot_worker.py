@@ -21,6 +21,8 @@ def start_boot_async(
             if on_log:
                 on_log("SQLite memory online")
 
+            _probe_tor_gateway(on_log)
+
             from brain import is_internet_available
 
             online = is_internet_available()
@@ -49,3 +51,32 @@ def start_boot_async(
     thread = threading.Thread(target=run, name="jarvis-boot", daemon=True)
     thread.start()
     return thread
+
+
+def _probe_tor_gateway(on_log: Callable[[str], None] | None) -> None:
+    """Non-blocking Tor SOCKS probe (boot thread only — never touches Tk layout)."""
+    import socket
+
+    host = "127.0.0.1"
+    port = 9050
+    try:
+        override = __import__("os").getenv("JARVIS_GHOST_TOR", "").strip()
+        if override and "://" in override:
+            from urllib.parse import urlparse
+
+            parsed = urlparse(override)
+            if parsed.hostname:
+                host = parsed.hostname
+            if parsed.port:
+                port = parsed.port
+    except Exception:
+        pass
+    try:
+        with socket.create_connection((host, port), timeout=1.5):
+            if on_log:
+                on_log(f"[TOR] Local SOCKS5 gateway reachable at {host}:{port}")
+    except OSError:
+        if on_log:
+            on_log(
+                f"[TOR] Gateway offline ({host}:{port}) — start Tor for Ghost .onion routes"
+            )

@@ -78,10 +78,21 @@ def init_db() -> None:
                     source TEXT,
                     synced INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS target_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    node_ip TEXT NOT NULL,
+                    reference_identifier TEXT,
+                    last_connected_timestamp TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_target_profiles_last_connected
+                    ON target_profiles(last_connected_timestamp DESC);
                 """
             )
             conn.commit()
             _ensure_offline_sync_column(conn)
+            _ensure_target_profiles_table(conn)
             _purge_legacy_auth_profile_keys(conn)
         finally:
             conn.close()
@@ -112,6 +123,111 @@ def _purge_legacy_auth_profile_keys(conn: sqlite3.Connection) -> None:
         [(k,) for k in legacy_keys],
     )
     conn.commit()
+
+
+def _ensure_target_profiles_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS target_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            node_ip TEXT NOT NULL,
+            reference_identifier TEXT,
+            last_connected_timestamp TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_target_profiles_last_connected
+            ON target_profiles(last_connected_timestamp DESC)
+        """
+    )
+    conn.commit()
+
+
+def upsert_target_profile(
+    node_ip: str,
+    reference_identifier: str = "",
+    *,
+    auth_port: int | None = None,
+) -> None:
+    """Persist or refresh the most recently used remote target configuration."""
+    ip = (node_ip or "").strip()
+    if not ip:
+        return
+    ensure_db_ready()
+    ref = (reference_identifier or "").strip()
+    ts = _utc_now_iso()
+    with _lock:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT id FROM target_profiles WHERE node_ip = ?",
+                (ip,),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    """
+                    UPDATE target_profiles
+                    SET reference_identifier = ?, last_connected_timestamp = ?
+                    WHERE id = ?
+                    """,
+                    (ref, ts, row["id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO target_profiles
+                        (node_ip, reference_identifier, last_connected_timestamp)
+                    VALUES (?, ?, ?)
+                    """,
+                    (ip, ref, ts),
+                )
+            if auth_port is not None:
+                conn.execute(
+                    """
+                    INSERT INTO user_profile (key, value, updated_at)
+                    VALUES ('target_profile_auth_port', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (str(int(auth_port)), ts),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_latest_target_profile() -> dict[str, str] | None:
+    """Return the most recently connected target profile, if any."""
+    ensure_db_ready()
+    with _lock:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT node_ip, reference_identifier, last_connected_timestamp
+                FROM target_profiles
+                ORDER BY last_connected_timestamp DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            port_row = conn.execute(
+                "SELECT value FROM user_profile WHERE key = 'target_profile_auth_port'"
+            ).fetchone()
+        finally:
+            conn.close()
+    if not row:
+        return None
+    out = {
+        "node_ip": row["node_ip"] or "",
+        "reference_identifier": row["reference_identifier"] or "",
+        "last_connected_timestamp": row["last_connected_timestamp"] or "",
+    }
+    if port_row and port_row["value"]:
+        out["auth_port"] = str(port_row["value"])
+    return out
 
 
 def _ensure_offline_sync_column(conn: sqlite3.Connection) -> None:
@@ -255,6 +371,90 @@ def _detect_language(text: str) -> str | None:
         return detect(text)
     except Exception:
         return None
+
+
+_CHAT_SESSION_TURNS_KEY = "gemini_chat_session_turns"
+
+
+def get_chat_session_turn_count() -> int:
+    """How many turns are in the current in-app Gemini chat session (persisted)."""
+    ensure_db_ready()
+    with _lock:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT value FROM user_profile WHERE key = ?",
+                (_CHAT_SESSION_TURNS_KEY,),
+            ).fetchone()
+        finally:
+            conn.close()
+    if not row or not row["value"]:
+        return 0
+    try:
+        return max(0, int(str(row["value"]).strip()))
+    except ValueError:
+        return 0
+
+
+def set_chat_session_turn_count(count: int) -> None:
+    """Persist turn count for dashboard session continuity hints."""
+    ensure_db_ready()
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO user_profile (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (_CHAT_SESSION_TURNS_KEY, str(max(0, count)), _utc_now_iso()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def reset_chat_session_turn_count() -> None:
+    set_chat_session_turn_count(0)
+
+
+def increment_chat_session_turn_count() -> int:
+    n = get_chat_session_turn_count() + 1
+    set_chat_session_turn_count(n)
+    return n
+
+
+def load_recent_session_messages(max_turns: int = 10) -> list[dict[str, str]]:
+    """Rebuild in-memory chat turns from SQLite for Gemini session continuity."""
+    ensure_db_ready()
+    limit = max(1, int(max_turns))
+    with _lock:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT user_input, jarvis_response
+                FROM conversations
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        finally:
+            conn.close()
+    rows = list(reversed(rows))
+    messages: list[dict[str, str]] = []
+    for row in rows:
+        user = (row["user_input"] or "").strip()
+        reply = (row["jarvis_response"] or "").strip()
+        if user:
+            messages.append({"role": "user", "content": user})
+        if reply:
+            messages.append({"role": "assistant", "content": reply})
+    return messages
 
 
 def save_interaction(

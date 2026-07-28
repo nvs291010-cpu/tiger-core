@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+print("[DEBUG] ui.py loading")
+
 import queue
 import threading
 import time
@@ -19,9 +21,20 @@ from boot_worker import start_boot_async
 from ctk_chrome import neon_divider
 from media_canvas import MultimodalMediaCanvas
 from universe_core import UniverseCoreWidget
-from window_shell import APP_HEIGHT, APP_WIDTH, OBSIDIAN, configure_standard_window
+from overview_formatter import (
+    OverviewStreamRenderer,
+    configure_overview_tags,
+    render_overview_markdown,
+)
+from window_shell import (
+    APP_WIDTH,
+    OBSIDIAN,
+    apply_window_branding_fallback_label,
+    configure_standard_window,
+)
 
 LEFT_HUD_WIDTH = 400
+REMOTE_TARGET_SIDEBAR_WIDTH = 252
 IDLE_CLEANUP_SECONDS = 5 * 60
 
 
@@ -101,6 +114,23 @@ class AgentWorker:
 
     def submit_text_command(self, text: str) -> None:
         """Run a typed command through Gemini streaming (no microphone)."""
+        from main import TorRoutingUiAdapter, schedule_async_agent_command
+
+        command = (text or "").strip()
+        if not command or self._brain is None or self._api_key is None or self._cfg_tts is None:
+            return
+        if auth_lock.is_locked():
+            self._log("**Access Denied** — system is locked.")
+            return
+        schedule_async_agent_command(
+            self.ui_queue,
+            TorRoutingUiAdapter(self.ui_queue),
+            command,
+            final=False,
+        )
+
+    def submit_prepared_command(self, text: str, *, final: bool = False) -> None:
+        """Invoke Gemini after async Tor/Ghost prep (no duplicate routing)."""
         command = (text or "").strip()
         if not command or self._brain is None or self._api_key is None or self._cfg_tts is None:
             return
@@ -112,7 +142,7 @@ class AgentWorker:
             command,
             self._api_key,
             self._cfg_tts,
-            final=False,
+            final=final,
         )
 
     def start(self) -> None:
@@ -189,6 +219,10 @@ class AgentWorker:
             on_execute_start=self._on_execute_start,
             on_log=lambda msg: self._log(msg),
             on_tool_call=self._on_tool_call,
+            on_security_progress=lambda progress, label: self._put(
+                "universe_op",
+                {"active": progress < 1.0, "progress": progress, "label": label},
+            ),
         )
 
         audio = AudioHandler(
@@ -197,6 +231,9 @@ class AgentWorker:
             input_device=self.cfg["input_device"],
         )
         brain = Brain(api_key=api_key, model=self.cfg["gemini_model"])
+        if memory.get_chat_session_turn_count() > 0:
+            for turn in memory.load_recent_session_messages(brain.max_history_turns):
+                brain._messages.append(turn)
         self._brain = brain
         self._api_key = api_key
         self._cfg_tts = cfg_tts
@@ -287,6 +324,13 @@ class AgentWorker:
 
             self._log(f"### You\n{transcript}")
 
+            from main import TorRoutingUiAdapter, prepare_command_off_main_thread
+
+            adapter = TorRoutingUiAdapter(self.ui_queue)
+            transcript = prepare_command_off_main_thread(
+                self.ui_queue, adapter, transcript
+            )
+
             if brain.should_exit(transcript):
                 self._enqueue_reply(brain, transcript, api_key, cfg_tts, final=True)
                 break
@@ -347,15 +391,25 @@ class AgentWorker:
         except TaskAbortedError:
             self._put("stream_end", "")
             self._put("task_aborted", None)
+            from tools import clear_tor_intel_routing
+
+            clear_tor_intel_routing()
             return
         except BrainError as exc:
             self._put("stream_end", "")
+            from tools import clear_tor_intel_routing
+
+            clear_tor_intel_routing()
             self._log(f"**Brain error:** {exc}")
             self._set_status("IDLE")
             return
 
         reply = "".join(reply_parts)
         self._put("stream_end", reply)
+
+        from tools import clear_tor_intel_routing
+
+        clear_tor_intel_routing()
 
         memory.save_interaction(
             user_text,
@@ -401,10 +455,12 @@ class JarvisWindow(ctk.CTk):
     """Main dashboard — standard floating desktop window."""
 
     def __init__(self) -> None:
+        print("[DEBUG] JarvisWindow.__init__ start")
         super().__init__(fg_color=OBSIDIAN)
         _configure_floating_main_window(self)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Double-Button-1>", self._on_titlebar_double_click, add="+")
+        self._deferred_startup_done = False
 
         self.cfg: dict | None = None
         self.worker: AgentWorker | None = None
@@ -425,6 +481,11 @@ class JarvisWindow(ctk.CTk):
         self._guidance_state = "IDLE"
         self._thinking_anim_index = 0
         self._thinking_anim_job: str | None = None
+        self._overview_renderer: OverviewStreamRenderer | None = None
+        self._source_chip_keys: set[str] = set()
+        self._exposure_flash_job: str | None = None
+        self._exposure_flash_on = False
+        self._exposure_flash_mark: str | None = None
 
         from main import register_grounding_citation_sink
 
@@ -442,10 +503,20 @@ class JarvisWindow(ctk.CTk):
         left_hud.grid(row=0, column=0, sticky="nsew", padx=(12, 8), pady=10)
         left_hud.grid_propagate(True)
 
+        if not getattr(self, "_icon_img", None):
+            fallback = apply_window_branding_fallback_label(left_hud)
+            if fallback is not None:
+                fallback.pack(anchor="w", pady=(0, 4))
+
         right_panel = ctk.CTkFrame(shell, fg_color=OBSIDIAN)
         right_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 12), pady=10)
         right_panel.grid_rowconfigure(1, weight=1)
         right_panel.grid_columnconfigure(0, weight=1)
+        right_panel.grid_columnconfigure(1, weight=0, minsize=REMOTE_TARGET_SIDEBAR_WIDTH)
+
+        self._remote_target_node_id: str | None = None
+        self._remote_stream_active = False
+        self._audio_bridge_on = False
 
         self.universe_core = UniverseCoreWidget(left_hud, size=190)
         self.universe_core.pack(pady=(4, 10))
@@ -529,17 +600,44 @@ class JarvisWindow(ctk.CTk):
             corner_radius=4,
         )
         log_wrap.grid(row=1, column=0, sticky="nsew")
-        log_wrap.grid_rowconfigure(0, weight=1)
+        log_wrap.grid_rowconfigure(2, weight=1)
         log_wrap.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            log_wrap,
+            text="SOURCES",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+            text_color="#64748B",
+        ).grid(row=0, column=0, sticky="w", padx=10, pady=(8, 0))
+
+        self.sources_carousel = ctk.CTkScrollableFrame(
+            log_wrap,
+            fg_color="#0A1020",
+            height=56,
+            orientation="horizontal",
+            border_width=1,
+            border_color="#1E293B",
+            corner_radius=6,
+        )
+        self.sources_carousel.grid(row=1, column=0, sticky="ew", padx=8, pady=(2, 4))
+        self._sources_placeholder = ctk.CTkLabel(
+            self.sources_carousel,
+            text="Grounded sources will appear here",
+            font=ctk.CTkFont(family="Consolas", size=9),
+            text_color="#475569",
+        )
+        self._sources_placeholder.pack(side="left", padx=8, pady=8)
 
         self.log_view = ctk.CTkTextbox(
             log_wrap,
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             fg_color="#060A14",
             text_color="#E2E8F0",
             wrap="word",
         )
-        self.log_view.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        self.log_view.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        configure_overview_tags(self.log_view._textbox)
+        self._overview_renderer = OverviewStreamRenderer(self.log_view._textbox)
 
         self.lock_overlay = ctk.CTkLabel(
             log_wrap,
@@ -549,8 +647,129 @@ class JarvisWindow(ctk.CTk):
             fg_color="#0A0F1D",
         )
 
+        remote_sidebar = ctk.CTkFrame(
+            right_panel,
+            fg_color="#060A14",
+            border_width=1,
+            border_color="#22C55E",
+            corner_radius=6,
+            width=REMOTE_TARGET_SIDEBAR_WIDTH,
+        )
+        remote_sidebar.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=0)
+        remote_sidebar.grid_propagate(False)
+
+        ctk.CTkLabel(
+            remote_sidebar,
+            text="🎯 REMOTE TARGET CONFIGURATION",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+            text_color="#4ADE80",
+            wraplength=REMOTE_TARGET_SIDEBAR_WIDTH - 16,
+            justify="left",
+        ).pack(anchor="w", padx=10, pady=(10, 8))
+
+        neon_divider(remote_sidebar).pack(fill="x", padx=8, pady=(0, 8))
+
+        self.remote_target_ip_var = ctk.StringVar()
+        self.remote_device_ref_var = ctk.StringVar()
+        self.remote_auth_port_var = ctk.StringVar(value="8765")
+
+        def _remote_field(label: str, var: ctk.StringVar, placeholder: str) -> None:
+            ctk.CTkLabel(
+                remote_sidebar,
+                text=label,
+                font=ctk.CTkFont(family="Consolas", size=8),
+                text_color="#94A3B8",
+            ).pack(anchor="w", padx=10, pady=(4, 2))
+            ctk.CTkEntry(
+                remote_sidebar,
+                textvariable=var,
+                placeholder_text=placeholder,
+                font=ctk.CTkFont(family="Consolas", size=10),
+                border_color="#22C55E",
+                fg_color="#0A1020",
+            ).pack(fill="x", padx=10, pady=(0, 6))
+
+        _remote_field(
+            "Target IP / Network Node",
+            self.remote_target_ip_var,
+            "192.168.1.42",
+        )
+        _remote_field(
+            "Associated Device Identifier (Email/Phone Reference)",
+            self.remote_device_ref_var,
+            "owner@phone.ref",
+        )
+        _remote_field(
+            "Access Authentication Port",
+            self.remote_auth_port_var,
+            "8765",
+        )
+
+        self.remote_handshake_btn = ctk.CTkButton(
+            remote_sidebar,
+            text="INITIALIZE REMOTE HANDSHAKE",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+            fg_color="#14532D",
+            hover_color="#166534",
+            border_width=1,
+            border_color="#4ADE80",
+            text_color="#ECFDF5",
+            command=self._on_remote_handshake,
+        )
+        self.remote_handshake_btn.pack(fill="x", padx=10, pady=(8, 10))
+
+        self.remote_cam_btn = ctk.CTkButton(
+            remote_sidebar,
+            text="STREAM REMOTE CAMERA",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+            fg_color="#0C4A6E",
+            hover_color="#0369A1",
+            border_width=1,
+            border_color="#00F0FF",
+            command=self._on_remote_camera_stream,
+        )
+        self.remote_cam_btn.pack(fill="x", padx=10, pady=4)
+
+        self.remote_dirs_btn = ctk.CTkButton(
+            remote_sidebar,
+            text="EXPLORE REMOTE DIRECTORIES",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+            fg_color="#312E81",
+            hover_color="#4338CA",
+            border_width=1,
+            border_color="#818CF8",
+            command=self._on_remote_explore_directories,
+        )
+        self.remote_dirs_btn.pack(fill="x", padx=10, pady=(4, 6))
+
+        self.remote_snapshot_btn = ctk.CTkButton(
+            remote_sidebar,
+            text="CAPTURE TELEMETRY SNAPSHOT",
+            font=ctk.CTkFont(family="Consolas", size=8, weight="bold"),
+            fg_color="#374151",
+            hover_color="#4B5563",
+            border_width=1,
+            border_color="#9CA3AF",
+            command=self._on_remote_telemetry_snapshot,
+        )
+        self.remote_snapshot_btn.pack(fill="x", padx=10, pady=4)
+
+        self.remote_audio_bridge_btn = ctk.CTkButton(
+            remote_sidebar,
+            text="TOGGLE AUDIO BRIDGE",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+            fg_color="#134E4A",
+            hover_color="#0F766E",
+            border_width=1,
+            border_color="#2DD4BF",
+            command=self._on_toggle_audio_bridge,
+        )
+        self.remote_audio_bridge_btn.pack(fill="x", padx=10, pady=(4, 12))
+
+        self._apply_latest_target_profile()
+
         guidance_row = ctk.CTkFrame(right_panel, fg_color="transparent")
-        guidance_row.grid(row=2, column=0, sticky="ew", pady=(8, 4))
+        guidance_row.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 4))
         guidance_row.grid_columnconfigure(0, weight=1)
 
         self.guidance_label = ctk.CTkLabel(
@@ -560,7 +779,7 @@ class JarvisWindow(ctk.CTk):
             text_color=GUIDANCE_BY_STATE["IDLE"][1],
             fg_color="#0A1020",
             corner_radius=4,
-            wraplength=APP_WIDTH - LEFT_HUD_WIDTH - 160,
+            wraplength=APP_WIDTH - LEFT_HUD_WIDTH - REMOTE_TARGET_SIDEBAR_WIDTH - 160,
             justify="center",
             anchor="center",
         )
@@ -589,7 +808,7 @@ class JarvisWindow(ctk.CTk):
             border_color="#00F0FF",
             corner_radius=4,
         )
-        console_wrap.grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        console_wrap.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         console_wrap.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -767,11 +986,43 @@ class JarvisWindow(ctk.CTk):
         self._ghost_on = False
         self._apply_lock_ui(auth_lock.is_locked())
         self._on_status("LOCKED" if auth_lock.is_locked() else "IDLE")
-        self._start_hud_telemetry()
         self.after(16, self._pump_ui_queue)
-        self.after(0, self._start_background_boot)
         self.after(500, self._start_idle_watchdog)
         self._bind_idle_activity_listeners()
+        self.bind("<Map>", self._on_window_mapped, add="+")
+        self.after(350, self._run_deferred_startup_once)
+        print("[DEBUG] JarvisWindow layout complete — awaiting visibility for background services")
+
+    def _on_window_mapped(self, _event: object = None) -> None:
+        self._run_deferred_startup_once()
+
+    def _run_deferred_startup_once(self) -> None:
+        """Start SQLite boot worker, telemetry, and mic agent only after the HUD is on screen."""
+        if self._deferred_startup_done or not self.winfo_exists():
+            return
+        try:
+            self.update_idletasks()
+        except Exception:
+            pass
+        self._deferred_startup_done = True
+        print("[DEBUG] Main window visible — starting isolated background services")
+        from main import register_remote_target_hooks
+
+        register_remote_target_hooks(self)
+        try:
+            from tools import ensure_jarvis_node_listener
+
+            port_raw = (
+                self.remote_auth_port_var.get().strip()
+                if hasattr(self, "remote_auth_port_var")
+                else "8765"
+            )
+            port = int(port_raw) if port_raw.isdigit() else 8765
+            ensure_jarvis_node_listener(port)
+        except Exception as exc:
+            self._append_activity(f"[REMOTE] Listener deferred: {exc}")
+        self._start_background_boot()
+        self._start_hud_telemetry()
 
     def _on_titlebar_double_click(self, event) -> None:
         """Fast exit when double-clicking near the top window chrome."""
@@ -942,7 +1193,187 @@ class JarvisWindow(ctk.CTk):
         self._stop_camera_feed()
 
     def _on_camera_frame(self, jpeg_bytes: bytes) -> None:
+        if self._remote_stream_active:
+            self.media_canvas.set_feed_live(True)
+            self.media_canvas.set_status("REMOTE LIVE")
         self.media_canvas.render_jpeg_frame(jpeg_bytes)
+
+    def _apply_latest_target_profile(self) -> None:
+        import memory
+
+        try:
+            memory.ensure_db_ready()
+            profile = memory.get_latest_target_profile()
+        except Exception as exc:
+            print(f"[DEBUG] target profile load skipped: {exc}")
+            return
+        if not profile:
+            return
+        if profile.get("node_ip"):
+            self.remote_target_ip_var.set(profile["node_ip"])
+        if profile.get("reference_identifier"):
+            self.remote_device_ref_var.set(profile["reference_identifier"])
+        if profile.get("auth_port"):
+            self.remote_auth_port_var.set(profile["auth_port"])
+        self.after(0, lambda: self._append_activity("[TARGET] Loaded latest device profile from SQLite."))
+
+    def _on_remote_telemetry_snapshot(self) -> None:
+        if auth_lock.is_locked():
+            self._append_log("**Access Denied** — unlock to capture telemetry snapshots.")
+            return
+
+        def work() -> None:
+            from tools import request_telemetry_snapshot
+
+            try:
+                prefix = "node_snapshot" if self._remote_stream_active else "camera_snapshot"
+                result = request_telemetry_snapshot(prefix=prefix)
+                self._ui_queue.put(("activity", result))
+            except Exception as exc:
+                self._ui_queue.put(("activity", f"[TELEMETRY] Snapshot failed: {exc}"))
+
+        _run_in_thread(work)
+
+    def _on_toggle_audio_bridge(self) -> None:
+        if auth_lock.is_locked():
+            self._append_log("**Access Denied** — unlock to use the audio bridge.")
+            return
+        ip, ref, _port = self._remote_target_fields()
+
+        def work() -> None:
+            from tools import (
+                TARGET_NODE_OFFLINE_MSG,
+                is_audio_bridge_active,
+                resolve_remote_node_id,
+                toggle_audio_bridge,
+            )
+
+            try:
+                node_id = self._remote_target_node_id or resolve_remote_node_id(ip, ref)
+                if not node_id:
+                    self._ui_queue.put(("activity", TARGET_NODE_OFFLINE_MSG))
+                    return
+                msg = toggle_audio_bridge(node_id)
+                active = is_audio_bridge_active()
+                self._ui_queue.put(
+                    ("audio_bridge_state", {"active": active, "message": msg})
+                )
+            except Exception as exc:
+                self._ui_queue.put(("activity", f"[AUDIO] Bridge error: {exc}"))
+
+        _run_in_thread(work)
+
+    def _remote_target_fields(self) -> tuple[str, str, int]:
+        ip = self.remote_target_ip_var.get().strip()
+        ref = self.remote_device_ref_var.get().strip()
+        port_raw = self.remote_auth_port_var.get().strip()
+        try:
+            port = int(port_raw) if port_raw else 8765
+        except ValueError:
+            port = 8765
+        return ip, ref, port
+
+    def _on_remote_handshake(self) -> None:
+        if auth_lock.is_locked():
+            self._append_log("**Access Denied** — unlock to initialize remote handshake.")
+            return
+        ip, ref, port = self._remote_target_fields()
+        self._touch_idle_clock()
+        self.universe_core.set_background_operation(True, progress=0.2, label="Remote handshake")
+
+        def work() -> None:
+            from tools import initialize_remote_handshake, resolve_remote_node_id
+
+            try:
+                msg = initialize_remote_handshake(ip, ref, port)
+                node_id = resolve_remote_node_id(ip, ref)
+                self._ui_queue.put(("remote_handshake_done", {"message": msg, "node_id": node_id}))
+            except Exception as exc:
+                from tools import TARGET_NODE_OFFLINE_MSG
+
+                self._ui_queue.put(
+                    (
+                        "remote_handshake_done",
+                        {"message": f"{TARGET_NODE_OFFLINE_MSG}\n{exc}", "node_id": None},
+                    )
+                )
+
+        _run_in_thread(work)
+
+    def _on_remote_camera_stream(self) -> None:
+        if auth_lock.is_locked():
+            self._append_log("**Access Denied** — unlock to stream remote camera.")
+            return
+        ip, ref, _port = self._remote_target_fields()
+
+        def work() -> None:
+            from tools import (
+                TARGET_NODE_OFFLINE_MSG,
+                resolve_remote_node_id,
+                start_remote_camera_stream,
+            )
+
+            try:
+                node_id = self._remote_target_node_id or resolve_remote_node_id(ip, ref)
+                if not node_id:
+                    self._ui_queue.put(("activity", TARGET_NODE_OFFLINE_MSG))
+                    self._ui_queue.put(("remote_target_offline", TARGET_NODE_OFFLINE_MSG))
+                    return
+                self._ui_queue.put(
+                    ("remote_stream_started", {"node_id": node_id, "ip": ip})
+                )
+                result = start_remote_camera_stream(node_id)
+                if result.startswith("Error") or TARGET_NODE_OFFLINE_MSG in result:
+                    self._ui_queue.put(("activity", result))
+            except Exception:
+                self._ui_queue.put(("remote_target_offline", TARGET_NODE_OFFLINE_MSG))
+
+        self.universe_core.set_background_operation(True, progress=0.35, label="Remote camera")
+        _run_in_thread(work)
+
+    def _on_remote_explore_directories(self) -> None:
+        if auth_lock.is_locked():
+            self._append_log("**Access Denied** — unlock to browse remote directories.")
+            return
+        ip, ref, _port = self._remote_target_fields()
+
+        def work() -> None:
+            from tools import (
+                TARGET_NODE_OFFLINE_MSG,
+                explore_remote_directories,
+                resolve_remote_node_id,
+            )
+
+            try:
+                node_id = self._remote_target_node_id or resolve_remote_node_id(ip, ref)
+                if not node_id:
+                    self._ui_queue.put(("activity", TARGET_NODE_OFFLINE_MSG))
+                    return
+                body = explore_remote_directories(node_id, ".")
+                self._ui_queue.put(
+                    ("log", f"### Remote directories ({ip})\n{body}")
+                )
+            except Exception as exc:
+                self._ui_queue.put(
+                    ("log", f"### Remote directories\n{TARGET_NODE_OFFLINE_MSG}\n{exc}")
+                )
+            finally:
+                self._ui_queue.put(("universe_op", {"active": False, "progress": 1.0}))
+
+        self.universe_core.set_background_operation(True, progress=0.25, label="Remote FS")
+        _run_in_thread(work)
+
+    def _on_remote_target_offline(self, message: str) -> None:
+        from tools import TARGET_NODE_OFFLINE_MSG, stop_remote_camera_stream
+
+        stop_remote_camera_stream()
+        self._remote_stream_active = False
+        self._remote_target_node_id = None
+        self.media_canvas.set_feed_live(False)
+        self.media_canvas.set_status("SIGNAL LOST")
+        self.universe_core.set_background_operation(False, progress=0.0)
+        line = message.strip() or TARGET_NODE_OFFLINE_MSG
+        self._append_activity(line)
 
     def _start_background_boot(self) -> None:
         self._append_log("*Opening interface — loading services in background…*")
@@ -965,7 +1396,13 @@ class JarvisWindow(ctk.CTk):
                 if kind == "log":
                     self._append_log(str(payload))
                 elif kind == "activity":
-                    self._append_activity(str(payload))
+                    line = str(payload)
+                    if "[⚠️ EXPOSURE ALERT]" in line:
+                        self._flash_exposure_alert_banner(line)
+                    else:
+                        self._append_activity(line)
+                elif kind == "exposure_alert":
+                    self._flash_exposure_alert_banner(str(payload))
                 elif kind == "status":
                     self._on_status(str(payload))
                     self._touch_idle_clock()
@@ -988,6 +1425,23 @@ class JarvisWindow(ctk.CTk):
                 elif kind == "security_done":
                     self._security_busy = False
                     self._set_shortcuts_enabled(not auth_lock.is_locked())
+                    self.universe_core.set_background_operation(False, progress=1.0)
+                elif kind == "agent_prepared":
+                    payload = payload if isinstance(payload, dict) else {}
+                    prepared = str(payload.get("text", ""))
+                    is_final = bool(payload.get("final", False))
+                    if self.worker is not None and prepared:
+                        self.worker.submit_prepared_command(prepared, final=is_final)
+                elif kind == "universe_op":
+                    data = payload if isinstance(payload, dict) else {}
+                    self.universe_core.set_background_operation(
+                        bool(data.get("active", False)),
+                        progress=float(data.get("progress", 0.0)),
+                        label=str(data.get("label", "")),
+                    )
+                elif kind == "holographic_diagnostic":
+                    if payload:
+                        self._append_log(str(payload))
                 elif kind == "listen_done":
                     pass
                 elif kind == "telemetry_hud":
@@ -996,21 +1450,35 @@ class JarvisWindow(ctk.CTk):
                     if isinstance(payload, list):
                         for cite in payload:
                             if isinstance(cite, dict):
+                                self._add_source_chip(
+                                    str(cite.get("title") or cite.get("domain", "Source")),
+                                    str(cite.get("url", "")),
+                                )
                                 self.media_canvas.add_source_citation(
                                     str(cite.get("domain", "source")),
                                     str(cite.get("url", "")),
                                 )
                     self._touch_idle_clock()
                 elif kind == "stream_start":
+                    self._clear_sources_carousel()
+                    if self._overview_renderer is not None:
+                        self._overview_renderer.reset()
                     self._stream_mark = self.log_view.index("end-1c")
-                    self.log_view.insert("end", "### JARVIS\n")
+                    self._text_insert("\n", "ov_body")
+                    self._text_insert("AI OVERVIEW\n", "ov_assistant_label")
+                    self._text_insert("─" * 42 + "\n", "ov_divider")
                     self.log_view.see("end")
                     self._touch_idle_clock()
                 elif kind == "stream_chunk":
-                    self.log_view.insert("end", str(payload))
+                    if self._overview_renderer is not None:
+                        self._overview_renderer.feed(str(payload))
+                    else:
+                        self.log_view.insert("end", str(payload))
                     self.log_view.see("end")
                 elif kind == "stream_end":
-                    self.log_view.insert("end", "\n\n")
+                    if self._overview_renderer is not None:
+                        self._overview_renderer.flush()
+                    self._text_insert("\n" + "─" * 42 + "\n\n", "ov_divider")
                     self.log_view.see("end")
                     self._stream_mark = None
                     self._console_busy = False
@@ -1021,6 +1489,50 @@ class JarvisWindow(ctk.CTk):
                     self._on_camera_frame(payload if isinstance(payload, (bytes, bytearray)) else b"")
                 elif kind == "camera_error":
                     self._on_camera_error(str(payload))
+                elif kind == "remote_target_offline":
+                    self._on_remote_target_offline(str(payload or ""))
+                elif kind == "remote_handshake_done":
+                    data = payload if isinstance(payload, dict) else {}
+                    msg = str(data.get("message", ""))
+                    node_id = data.get("node_id")
+                    if node_id:
+                        self._remote_target_node_id = str(node_id)
+                    try:
+                        import memory
+
+                        ip, ref, port = self._remote_target_fields()
+                        memory.upsert_target_profile(ip, ref, auth_port=port)
+                    except Exception:
+                        pass
+                    self._append_log(f"### Remote handshake\n{msg}")
+                    self._append_activity(msg.split("\n")[0][:160])
+                    self.universe_core.set_background_operation(False, progress=1.0)
+                elif kind == "audio_bridge_state":
+                    data = payload if isinstance(payload, dict) else {}
+                    active = bool(data.get("active"))
+                    msg = str(data.get("message", ""))
+                    self._audio_bridge_on = active
+                    if hasattr(self, "remote_audio_bridge_btn"):
+                        label = (
+                            "DISABLE AUDIO BRIDGE"
+                            if active
+                            else "TOGGLE AUDIO BRIDGE"
+                        )
+                        self.remote_audio_bridge_btn.configure(
+                            text=label,
+                            fg_color="#1a4d2e" if active else "#2a2a2a",
+                        )
+                    if msg:
+                        self._append_activity(msg[:200])
+                elif kind == "remote_stream_started":
+                    data = payload if isinstance(payload, dict) else {}
+                    self._remote_stream_active = True
+                    if data.get("node_id"):
+                        self._remote_target_node_id = str(data["node_id"])
+                    ip = str(data.get("ip", "remote"))
+                    self.media_canvas.set_feed_live(True)
+                    self.media_canvas.set_status(f"REMOTE · {ip}")
+                    self._append_log(f"**Remote camera:** streaming from `{ip}`")
                 elif kind == "camera_started":
                     self._on_camera_started(payload)
                 elif kind == "task_aborted":
@@ -1069,6 +1581,12 @@ class JarvisWindow(ctk.CTk):
             border_color="#00F0FF",
         )
         frame.pack(fill="x", pady=6)
+        ctk.CTkLabel(
+            frame,
+            text="TARGET INVESTIGATION MATRIX",
+            font=ctk.CTkFont(family="Consolas", size=9, weight="bold"),
+            text_color="#F59E0B",
+        ).pack(anchor="w", padx=8, pady=(8, 4))
         row = ctk.CTkFrame(frame, fg_color="transparent")
         row.pack(fill="x", padx=8, pady=8)
         self.osint_type = ctk.CTkComboBox(row, values=["Name", "Email", "Phone Number"], width=120)
@@ -1133,6 +1651,12 @@ class JarvisWindow(ctk.CTk):
             return
         ghost_mode.set_ghost_mode(not ghost_mode.is_ghost_mode_active())
         self._refresh_ghost_button()
+        if ghost_mode.is_ghost_mode_active():
+            self._append_activity(
+                "[GHOST MODE] Active — .onion and leak OSINT requests route via Tor SOCKS5."
+            )
+        else:
+            self._append_activity("[GHOST MODE] Disabled — standard egress restored.")
 
     def _toggle_privacy(self) -> None:
         if auth_lock.is_locked():
@@ -1184,13 +1708,39 @@ class JarvisWindow(ctk.CTk):
         self._on_status("EXECUTING")
 
         def work() -> None:
-            from tools import osint_report_to_visuals, run_osint_lookup
+            from tools import (
+                PHONE_EXPOSURE_ALERT_MSG,
+                format_phone_number,
+                osint_report_to_visuals,
+                run_osint_lookup,
+                run_target_investigation_matrix_phone,
+            )
 
-            report = run_osint_lookup(target_type, query)
+            if target_type == "phone":
+                formatted = format_phone_number(query) or query
+                self._ui_queue.put(
+                    ("activity", f"[MATRIX] Passive registry trace → {formatted}")
+                )
+                matrix = run_target_investigation_matrix_phone(formatted)
+                overview = (matrix.get("overview_markdown") or "").strip()
+                report = matrix.get("osint_report") or ""
+                if ghost_mode.is_ghost_mode_active():
+                    report = (
+                        "ANONYMOUS PASSTHROUGH ROUTING OPERATIONAL - IDENTITY SHIELDED\n"
+                        "(Passive footprinting only — local IP not sent to remote registries.)\n\n"
+                        + report
+                    )
+                if matrix.get("breach", {}).get("exposed"):
+                    self._ui_queue.put(("exposure_alert", PHONE_EXPOSURE_ALERT_MSG))
+                if overview:
+                    self._ui_queue.put(("log", overview))
+            else:
+                report = run_osint_lookup(target_type, query)
+
             visuals = osint_report_to_visuals(
                 report,
                 target_type=target_type,
-                query=query,
+                query=query if target_type != "phone" else (format_phone_number(query) or query),
             )
             self._ui_queue.put(("media", visuals))
             self._ui_queue.put(("log", f"### OSINT Investigation\n```\n{report}\n```"))
@@ -1225,19 +1775,32 @@ class JarvisWindow(ctk.CTk):
         def work() -> None:
             from tools import (
                 analyze_wifi_traffic_snapshot,
-                run_local_network_audit,
-                scan_target_ports,
+                audit_network_vulnerabilities,
+                simulate_payload_delivery,
             )
 
-            if action == "network":
-                title, body = "Audit Local Network", run_local_network_audit()
-            elif action == "ports":
-                title, body = "Port Scanner Diagnostic", scan_target_ports(target_ip)
-            elif action == "wifi":
-                title, body = "Wifi Traffic Analyzer", analyze_wifi_traffic_snapshot()
-            else:
-                title, body = "Security Audit", "Unknown security macro."
-            self._ui_queue.put(("log", f"### {title}\n```\n{body}\n```"))
+            try:
+                if action == "network":
+                    title, body = (
+                        "LAN Vulnerability Audit",
+                        audit_network_vulnerabilities(""),
+                    )
+                elif action == "ports":
+                    title, body = (
+                        "Defensive Target Probe",
+                        simulate_payload_delivery(target_ip),
+                    )
+                elif action == "wifi":
+                    title, body = "Wifi Traffic Analyzer", analyze_wifi_traffic_snapshot()
+                else:
+                    title, body = "Security Audit", "Unknown security macro."
+            except Exception as exc:
+                from tools import format_network_diagnostic
+
+                title, body = "Security Audit", format_network_diagnostic(
+                    f"Security macro ({action})", exc
+                )
+            self._ui_queue.put(("log", f"### {title}\n{body}"))
             self._ui_queue.put(("status", "LOCKED" if auth_lock.is_locked() else "IDLE"))
             self._ui_queue.put(("security_done", None))
 
@@ -1255,15 +1818,137 @@ class JarvisWindow(ctk.CTk):
         self._on_status("LOCKED" if locked else "IDLE")
         self._refresh_console_controls()
 
+    def _text_insert(self, text: str, tag: str | None = None) -> None:
+        widget = self.log_view._textbox
+        if tag:
+            widget.insert("end", text, tag)
+        else:
+            widget.insert("end", text)
+
+    def _clear_sources_carousel(self) -> None:
+        self._source_chip_keys.clear()
+        for child in self.sources_carousel.winfo_children():
+            child.destroy()
+        self._sources_placeholder = ctk.CTkLabel(
+            self.sources_carousel,
+            text="Grounded sources will appear here",
+            font=ctk.CTkFont(family="Consolas", size=9),
+            text_color="#475569",
+        )
+        self._sources_placeholder.pack(side="left", padx=8, pady=8)
+
+    def _open_source_url(self, url: str) -> None:
+        link = (url or "").strip()
+        if not link:
+            return
+        try:
+            from tools import open_browser
+
+            open_browser(link)
+            telemetry.log_activity(f"[SOURCE] Opened in browser: {link}")
+        except Exception as exc:
+            self._append_activity(f"[SOURCE] Could not open link: {exc}")
+        self._touch_idle_clock()
+
+    def _add_source_chip(self, title: str, url: str) -> None:
+        link = (url or "").strip()
+        if not link:
+            return
+        key = link.lower()
+        if key in self._source_chip_keys:
+            return
+        self._source_chip_keys.add(key)
+        if getattr(self, "_sources_placeholder", None) is not None:
+            try:
+                self._sources_placeholder.destroy()
+            except Exception:
+                pass
+            self._sources_placeholder = None
+        label = (title or "Source").strip()[:48]
+        chip = ctk.CTkButton(
+            self.sources_carousel,
+            text=label,
+            width=min(max(len(label) * 9, 72), 180),
+            height=32,
+            fg_color="#0F172A",
+            hover_color="#1E3A5F",
+            border_width=1,
+            border_color="#00F0FF",
+            text_color="#E2E8F0",
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
+            corner_radius=16,
+            command=lambda u=link: self._open_source_url(u),
+        )
+        chip.pack(side="left", padx=4, pady=6)
+
     def _append_activity(self, line: str) -> None:
         self.log_view.insert("end", line + "\n")
         self.log_view.see("end")
+
+    def _flash_exposure_alert_banner(self, message: str) -> None:
+        from tools import PHONE_EXPOSURE_ALERT_MSG
+
+        text = (message or PHONE_EXPOSURE_ALERT_MSG).strip()
+        widget = self.log_view._textbox
+        if self._exposure_flash_job is not None:
+            try:
+                self.after_cancel(self._exposure_flash_job)
+            except Exception:
+                pass
+            self._exposure_flash_job = None
+        widget.insert("end", text + "\n", "exposure_alert")
+        self._exposure_flash_mark = widget.index("end-2l linestart")
+        self._exposure_flash_on = True
+        self.log_view.see("end")
+
+        def _tick() -> None:
+            if not self.winfo_exists() or self._exposure_flash_mark is None:
+                return
+            end = widget.index(f"{self._exposure_flash_mark} lineend")
+            widget.tag_remove("exposure_alert", self._exposure_flash_mark, end)
+            widget.tag_remove("exposure_alert_dim", self._exposure_flash_mark, end)
+            tag = "exposure_alert_dim" if self._exposure_flash_on else "exposure_alert"
+            widget.tag_add(tag, self._exposure_flash_mark, end)
+            self._exposure_flash_on = not self._exposure_flash_on
+            self._exposure_flash_job = self.after(480, _tick)
+
+        self._exposure_flash_job = self.after(480, _tick)
+        self.after(12000, self._stop_exposure_alert_flash)
+
+    def _stop_exposure_alert_flash(self) -> None:
+        if self._exposure_flash_job is not None:
+            try:
+                self.after_cancel(self._exposure_flash_job)
+            except Exception:
+                pass
+            self._exposure_flash_job = None
+        widget = self.log_view._textbox
+        if self._exposure_flash_mark is not None:
+            end = widget.index(f"{self._exposure_flash_mark} lineend")
+            widget.tag_remove("exposure_alert_dim", self._exposure_flash_mark, end)
+            widget.tag_add("exposure_alert", self._exposure_flash_mark, end)
+        self._exposure_flash_mark = None
 
     def _clear_logs(self) -> None:
         self.log_view.delete("1.0", "end")
 
     def _append_log(self, markdown: str) -> None:
-        self.log_view.insert("end", markdown + "\n\n")
+        text = (markdown or "").strip()
+        if text.startswith("### You"):
+            body = text.replace("### You", "", 1).strip()
+            self._text_insert("\n", "ov_body")
+            self._text_insert("You\n", "ov_user_label")
+            render_overview_markdown(self.log_view._textbox, body)
+            self._text_insert("\n", "ov_body")
+        elif text.startswith("### JARVIS"):
+            body = text.replace("### JARVIS", "", 1).strip()
+            self._text_insert("\n", "ov_body")
+            self._text_insert("JARVIS\n", "ov_assistant_label")
+            render_overview_markdown(self.log_view._textbox, body)
+            self._text_insert("\n", "ov_body")
+        else:
+            render_overview_markdown(self.log_view._textbox, text)
+            self._text_insert("\n", "ov_body")
         self.log_view.see("end")
 
     def _touch_idle_clock(self) -> None:
@@ -1292,6 +1977,7 @@ class JarvisWindow(ctk.CTk):
 
     def _perform_idle_cleanup(self) -> None:
         self.media_canvas.clear_idle_clutter()
+        self._clear_sources_carousel()
         self.console_var.set("")
         self._append_activity("[IDLE] Cleared canvas citations and console after 5 min idle.")
 
@@ -1364,7 +2050,10 @@ class JarvisWindow(ctk.CTk):
     def _on_close(self) -> None:
         from main import register_grounding_citation_sink
         from sync_monitor import stop_offline_sync_monitor
+        from tools import stop_audio_bridge, stop_remote_camera_stream
 
+        stop_remote_camera_stream()
+        stop_audio_bridge()
         register_grounding_citation_sink(None)
 
         if self._telemetry_stop is not None:
@@ -1420,9 +2109,10 @@ def _run_jarvis_auth_shell() -> bool:
     """
     Single 1000×650 auth window: registration → unlock layer → dashboard.
     """
+    print("[DEBUG] _run_jarvis_auth_shell() start")
     import customtkinter as ctk
 
-    from window_shell import OBSIDIAN, configure_standard_window
+    from window_shell import APP_WIDTH, OBSIDIAN, configure_standard_window
 
     result = {"ok": False}
     ctk.set_appearance_mode("dark")
@@ -1541,7 +2231,9 @@ def _run_jarvis_auth_shell() -> bool:
     entry.bind("<Return>", lambda _event: submit())
 
     layout(mode_setup=mode["setup"])
+    print("[DEBUG] Auth shell entering mainloop (primary thread)")
     root.mainloop()
+    print("[DEBUG] Auth shell mainloop exited")
     try:
         root.destroy()
     except Exception:
@@ -1550,24 +2242,44 @@ def _run_jarvis_auth_shell() -> bool:
 
 
 def run_gui() -> None:
+    import threading
+
+    print("[DEBUG] run_gui() entered")
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError("run_gui() must run on the primary thread.")
+
     import customtkinter as ctk
 
-    memory.ensure_db_ready()
+    print("[DEBUG] Ensuring SQLite ready for auth gate (main thread)")
+    try:
+        memory.ensure_db_ready()
+    except Exception as exc:
+        print(f"[DEBUG] SQLite init failed: {exc}")
+        raise
+
     auth_lock.lock()
 
     if not _run_jarvis_auth_shell():
+        print("[DEBUG] Auth cancelled or failed — exiting run_gui")
         return
 
+    print("[DEBUG] Auth OK — building main dashboard")
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
     app = JarvisWindow()
+    print("[DEBUG] Main window instantiated successfully")
     app.update_idletasks()
     app.deiconify()
     app.lift()
     app.focus_force()
 
     def _welcome_worker() -> None:
-        play_post_login_welcome()
+        try:
+            play_post_login_welcome()
+        except Exception as exc:
+            print(f"[DEBUG] Welcome TTS worker error: {exc}")
 
     threading.Thread(target=_welcome_worker, name="jarvis-welcome-tts", daemon=True).start()
+    print("[DEBUG] Entering mainloop on primary thread")
     app.mainloop()
+    print("[DEBUG] Main dashboard mainloop exited")

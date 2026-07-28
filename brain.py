@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import queue as thread_queue
 import re
 import socket
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List
@@ -59,6 +61,15 @@ feed on your central Multimodal Media Canvas.
 
 Use real HTTPS image/map URLs when possible. Keep spoken summary concise outside the block.
 
+Search and overview answers (Google AI Overview style):
+When answering lookups, news, or how-to questions (especially with search grounding):
+- Open with 1–2 sentences that directly answer the question.
+- Use ## Section headers for major themes (never prefix with "Overview").
+- Use bullet lines starting with "- " for scannable facts.
+- Put a line containing only "---" between major sections.
+- Keep paragraphs short; prefer bullets over walls of text.
+Follow-ups like "tell me more about the first point" must use prior turns in this chat.
+
 Active tools:
 - open_browser(url): open any website in the user's browser.
 - run_system_command(command, use_powershell): run cmd/PowerShell for system stats, files, folders, or launching apps.
@@ -69,17 +80,28 @@ Active tools:
 Defensive security (HUD / authorized LAN only):
 - run_local_network_audit(): ping/ARP snapshot of local subnet devices.
 - scan_target_ports(target_ip): check common ports on a private/LAN IP.
+- audit_network_vulnerabilities(subnet): white-hat Wi-Fi perimeter audit — list LAN devices and exposed ports.
+- simulate_payload_delivery(target_ip): safe configuration probe on a LAN device with remediation guidance (no malware).
 - analyze_wifi_traffic_snapshot(): read-only Wi-Fi/interface status (no packet capture).
 
 When Ghost Mode is enabled, you are operating as an anonymous cybersecurity analyst. Focus entirely on \
 passive footprinting and intelligence gathering while keeping our local IP, location, and credentials \
-strictly hidden from all outgoing web traffic. OSINT and fetch_web_page requests use rotated client headers \
-and optional Tor/proxy egress configured in the environment.
+strictly hidden from all outgoing web traffic. For .onion URLs and deep-security data leak sweeps, \
+Jarvis routes fetches through the local Tor SOCKS5 gateway (socks5h://127.0.0.1:9050) via execute_tor_request \
+— never fall back to clearnet for those targets if Tor is unavailable; report the error instead.
 
 OSINT Investigation HUD (lawful public sources only):
 - run_osint_lookup(target_type, query): target_type is name, email, or phone — uses RDAP/WHOIS-style \
 registry data, DNS, optional Have I Been Pwned (HIBP_API_KEY), optional Holehe CLI, and public search hints. \
 Use only for authorized defensive research on targets you may legally investigate.
+
+Target Investigation Matrix (phone OSINT):
+- format_phone_number(raw_number): strip spaces/dashes/parentheses and normalize to E.164 (+1 / +91 heuristics).
+- simulate_passive_registry_trace(phone_number): passive carrier, regional assignment, and registry hints via \
+public sandbox queries (optional NUMVERIFY_API_KEY).
+- Phone lookups run a passive breach exposure sensor; if historical public leak archives correlate, the HUD \
+flashes: "[⚠️ EXPOSURE ALERT] Target credentials identified in historical public breach logs! Immediate security hardening required."
+- Present passive registry traces in the Results panel using ## section headers and bullet lists (Google AI Overview style).
 
 Password Vault (cryptographic utilities):
 - generate_secure_password(length, include_symbols): secrets-based strong passwords.
@@ -115,6 +137,8 @@ After tool output is provided, summarize results for the user in plain language.
 
 MAX_TOOL_ROUNDS = 8
 DEFAULT_MODEL = "gemini-flash-latest"
+STREAM_SLICE_CHARS = 2  # low-latency UI token pacing (~200ms to first paint with 16ms pump)
+_GEMINI_STREAM_DONE = object()
 DEFAULT_OLLAMA_MODEL = "llama3"
 DEFAULT_OLLAMA_URL = "http://localhost:11434/api/generate"
 
@@ -174,6 +198,8 @@ class Brain:
     ollama_url: str = DEFAULT_OLLAMA_URL
     _messages: List[Dict[str, str]] = field(default_factory=list, init=False)
     _client: genai.Client = field(init=False, repr=False)
+    _gemini_chat: Any | None = field(default=None, init=False, repr=False)
+    _last_stream_function_calls: list[Any] = field(default_factory=list, init=False, repr=False)
     _inference_mode: str = field(default="online", init=False)
     _grounding_logged: set[str] = field(default_factory=set, init=False)
 
@@ -190,6 +216,8 @@ class Brain:
 
     def reset_conversation(self) -> None:
         self._messages = []
+        self._gemini_chat = None
+        memory.reset_chat_session_turn_count()
 
     @property
     def inference_mode(self) -> str:
@@ -218,6 +246,7 @@ class Brain:
         max_messages = self.max_history_turns * 2
         if len(self._messages) > max_messages:
             self._messages = self._messages[-max_messages:]
+            self._gemini_chat = None
 
     def _gemini_tools(self) -> list[types.Tool]:
         declarations = [
@@ -249,6 +278,8 @@ class Brain:
         return base
 
     def _memory_history_contents(self) -> list[types.Content]:
+        if self._messages or memory.get_chat_session_turn_count() > 0:
+            return []
         recent = memory.get_recent_context(5)
         if not recent.strip():
             return []
@@ -283,7 +314,175 @@ class Brain:
         }
         if with_tools:
             kwargs["tools"] = self._gemini_tools()
+            kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
+                disable=True,
+            )
         return types.GenerateContentConfig(**kwargs)
+
+    def _ensure_gemini_chat(self) -> Any:
+        """Persistent multi-turn session via the official Gen AI ``chats`` API."""
+        if self._gemini_chat is not None:
+            return self._gemini_chat
+        history: list[Any] = []
+        if len(self._messages) > 1:
+            history = self._to_gemini_contents()[:-1]
+        elif len(self._messages) == 1:
+            history = []
+        self._gemini_chat = self._client.chats.create(
+            model=self.model,
+            config=self._generate_config(with_tools=True),
+            history=history or None,
+        )
+        return self._gemini_chat
+
+    def _yield_text_slices(self, text: str) -> Iterator[str]:
+        if not text:
+            return
+        step = max(1, STREAM_SLICE_CHARS)
+        for i in range(0, len(text), step):
+            yield text[i : i + step]
+
+    def _iter_models_generate_stream_async(
+        self,
+        contents: list[Any],
+        *,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> Iterator[str]:
+        """Background-thread ``models.generate_content_stream`` for non-blocking token delivery."""
+
+        def _aborted() -> bool:
+            return bool(should_abort and should_abort())
+
+        out: thread_queue.SimpleQueue[Any] = thread_queue.SimpleQueue()
+        config = self._generate_config(with_tools=True)
+        holder: dict[str, list[Any]] = {"function_calls": []}
+        lock = threading.Lock()
+
+        def producer() -> None:
+            try:
+                stream = self._client.models.generate_content_stream(
+                    model=self.model,
+                    contents=contents,
+                    config=config,
+                )
+                last_chunk: Any | None = None
+                for chunk in stream:
+                    if _aborted():
+                        out.put(TaskAbortedError("Operational sequence aborted."))
+                        return
+                    last_chunk = chunk
+                    from main import record_grounding_sources
+
+                    record_grounding_sources(chunk, seen=self._grounding_logged)
+                    if not getattr(chunk, "candidates", None):
+                        continue
+                    parts = chunk.candidates[0].content.parts or []
+                    for part in parts:
+                        if getattr(part, "function_call", None):
+                            with lock:
+                                holder["function_calls"].append(part.function_call)
+                        elif getattr(part, "text", None):
+                            out.put(part.text)
+                if last_chunk is not None:
+                    telemetry.record_gemini_usage(
+                        last_chunk, fallback_prompt_text=str(contents)
+                    )
+                out.put(_GEMINI_STREAM_DONE)
+            except Exception as exc:
+                out.put(exc)
+
+        threading.Thread(
+            target=producer, name="gemini-models-stream", daemon=True
+        ).start()
+
+        while True:
+            item = out.get()
+            if item is _GEMINI_STREAM_DONE:
+                with lock:
+                    self._last_stream_function_calls = list(holder["function_calls"])
+                return
+            if isinstance(item, TaskAbortedError):
+                raise item
+            if isinstance(item, Exception):
+                raise self._map_api_error(item) from item
+            yield from self._yield_text_slices(str(item))
+
+    def _iter_chat_stream(
+        self,
+        message: str | types.Content | list[types.Part],
+        *,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> Iterator[str]:
+        """Stream assistant text on a worker thread (chat API); yields small slices for the HUD."""
+
+        def _aborted() -> bool:
+            return bool(should_abort and should_abort())
+
+        out: thread_queue.SimpleQueue[Any] = thread_queue.SimpleQueue()
+        holder: dict[str, list[Any]] = {"function_calls": []}
+        lock = threading.Lock()
+
+        def producer() -> None:
+            try:
+                chat = self._ensure_gemini_chat()
+                last_chunk: Any | None = None
+                last_exc: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        telemetry.log_activity(f"Gemini chat stream ({self.model})…")
+                        stream = chat.send_message_stream(message)
+                        for chunk in stream:
+                            if _aborted():
+                                out.put(TaskAbortedError("Operational sequence aborted."))
+                                return
+                            last_chunk = chunk
+                            from main import record_grounding_sources
+
+                            record_grounding_sources(chunk, seen=self._grounding_logged)
+                            if not getattr(chunk, "candidates", None):
+                                continue
+                            parts = chunk.candidates[0].content.parts or []
+                            for part in parts:
+                                if getattr(part, "function_call", None):
+                                    with lock:
+                                        holder["function_calls"].append(part.function_call)
+                                elif getattr(part, "text", None):
+                                    out.put(part.text)
+                        if last_chunk is not None:
+                            telemetry.record_gemini_usage(
+                                last_chunk, fallback_prompt_text=str(message)
+                            )
+                        out.put(_GEMINI_STREAM_DONE)
+                        return
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt < 2 and self._retryable(exc):
+                            time.sleep(1.5 * (attempt + 1))
+                            continue
+                        out.put(self._map_api_error(exc))
+                        return
+                if last_exc is not None:
+                    out.put(self._map_api_error(last_exc))
+            except Exception as exc:
+                out.put(exc)
+
+        threading.Thread(
+            target=producer, name="gemini-chat-stream", daemon=True
+        ).start()
+
+        while True:
+            item = out.get()
+            if item is _GEMINI_STREAM_DONE:
+                with lock:
+                    self._last_stream_function_calls = list(holder["function_calls"])
+                return
+            if isinstance(item, TaskAbortedError):
+                raise item
+            if isinstance(item, BrainError):
+                raise item
+            if isinstance(item, Exception):
+                raise self._map_api_error(item) from item
+            yield from self._yield_text_slices(str(item))
 
     def _to_gemini_contents(self) -> list[types.Content]:
         contents: list[types.Content] = []
@@ -462,65 +661,28 @@ class Brain:
         def _aborted() -> bool:
             return bool(should_abort and should_abort())
 
-        contents: list[Any] = self._memory_history_contents() + list(
-            self._to_gemini_contents()
-        )
+        outbound: str | types.Content = user_text
+        mem = self._memory_history_contents()
+        if mem and self._gemini_chat is None and len(self._messages) == 1:
+            mem_text = ""
+            if mem[0].parts:
+                mem_text = getattr(mem[0].parts[0], "text", "") or ""
+            if mem_text:
+                outbound = f"{mem_text}\n\n---\n\n{user_text}"
 
         for _ in range(MAX_TOOL_ROUNDS):
             if _aborted():
                 raise TaskAbortedError("Operational sequence aborted.")
-            config = self._generate_config(with_tools=True)
-            function_calls: list[Any] = []
+
             text_parts: list[str] = []
-            last_chunk: Any | None = None
-            last_exc: Exception | None = None
-            for attempt in range(3):
-                try:
-                    telemetry.log_activity(f"Gemini stream ({self.model})…")
-                    function_calls = []
-                    text_parts = []
-                    stream = self._client.models.generate_content_stream(
-                        model=self.model,
-                        contents=contents,
-                        config=config,
-                    )
-                    for chunk in stream:
-                        if _aborted():
-                            raise TaskAbortedError("Operational sequence aborted.")
-                        last_chunk = chunk
-                        if not getattr(chunk, "candidates", None):
-                            continue
-                        from main import record_grounding_sources
+            for delta in self._iter_chat_stream(outbound, should_abort=should_abort):
+                text_parts.append(delta)
+                yield delta
 
-                        record_grounding_sources(chunk, seen=self._grounding_logged)
-                        parts = chunk.candidates[0].content.parts or []
-                        for part in parts:
-                            if getattr(part, "function_call", None):
-                                function_calls.append(part.function_call)
-                            if getattr(part, "text", None) and not function_calls:
-                                text_parts.append(part.text)
-                                yield part.text
-                    if last_chunk is not None:
-                        telemetry.record_gemini_usage(
-                            last_chunk, fallback_prompt_text=str(contents)
-                        )
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    if attempt < 2 and self._retryable(exc):
-                        time.sleep(1.5 * (attempt + 1))
-                        continue
-                    raise self._map_api_error(exc) from exc
-            else:
-                if last_exc is not None:
-                    raise self._map_api_error(last_exc)
-                raise BrainError("Gemini stream failed.")
-
+            function_calls = list(self._last_stream_function_calls)
             if function_calls:
                 if _aborted():
                     raise TaskAbortedError("Operational sequence aborted.")
-                if last_chunk and getattr(last_chunk, "candidates", None):
-                    contents.append(last_chunk.candidates[0].content)
                 response_parts: list[types.Part] = []
                 for fc in function_calls:
                     if _aborted():
@@ -534,12 +696,13 @@ class Brain:
                             response={"output": result},
                         )
                     )
-                contents.append(types.Content(role="user", parts=response_parts))
+                outbound = types.Content(role="user", parts=response_parts)
                 continue
 
             reply = "".join(text_parts).strip()
             self._messages.append({"role": "assistant", "content": reply})
             self._trim_history()
+            memory.increment_chat_session_turn_count()
             return
 
         yield "I reached the maximum tool steps for that request."
